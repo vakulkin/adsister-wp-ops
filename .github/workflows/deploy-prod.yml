@@ -451,8 +451,9 @@ jobs:
             echo "ERROR: No wp-content/{plugins,themes,mu-plugins,languages} directories found in repository" >&2
             exit 1
           fi
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o BatchMode=yes -o ConnectTimeout=15)
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15"
-          CACHE_REMOTE="$($SSH_CMD -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+          CACHE_REMOTE="$(ssh "${SSH_OPTS[@]}" -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             DEPLOY_CACHE_DIR="$(printf '%q' "$DEPLOY_CACHE_DIR")" \
             STAGE_DIRS="$(printf '%q' "$STAGE_DIRS")" \
             'bash -s' <<'REMOTE'
@@ -737,10 +738,11 @@ jobs:
           REMOTE_PATH: ${{ inputs.remote_path }}
         run: |
           set -euo pipefail
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o BatchMode=yes -o ConnectTimeout=15)
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15"
           REMOTE_ABS="$REMOTE_PATH"
           if [[ "$REMOTE_ABS" != /* ]]; then
-            REMOTE_ABS="$($SSH_CMD -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            REMOTE_ABS="$(ssh "${SSH_OPTS[@]}" -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
               REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
               'bash -s' <<'REMOTE'
           set -euo pipefail
@@ -951,13 +953,17 @@ jobs:
           BODY_FILE="$(mktemp)"
           trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
           read -r -a routes <<< "${SMOKE_ROUTES}"
+          if (( ${#routes[@]} == 0 )); then
+            echo "ERROR: smoke_routes must not be empty" >&2
+            exit 1
+          fi
           for route in "${routes[@]}"; do
             if ! [[ "$route" =~ ^/[A-Za-z0-9_./?=\&%-]*$ ]]; then
               echo "ERROR: Invalid smoke route '${route}'" >&2
               exit 1
             fi
             TARGET="${SITE_URL%/}${route}"
-            HTTP_CODE="$(curl -sS -L --proto-redir '=https,http' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+            HTTP_CODE="$(curl -sS -L --proto '=https' --proto-redir '=https' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
               --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -- "$TARGET")"
             echo "Smoke check ${TARGET}: HTTP ${HTTP_CODE}"
             test "$HTTP_CODE" = "200"

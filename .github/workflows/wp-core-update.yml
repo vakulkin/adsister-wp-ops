@@ -269,7 +269,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             TARGET_ENV="$(printf '%q' "$TARGET_ENV")" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
@@ -356,7 +356,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             TARGET_ENV="$(printf '%q' "$TARGET_ENV")" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
@@ -463,7 +463,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
             'bash -s' <<'REMOTE'
@@ -540,11 +540,23 @@ jobs:
               CODE="$(curl -sS -o /dev/null -D "$HDR_FILE" -w '%{http_code}' --max-time 20 \
                 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
               echo "Staging unauthenticated guard status: ${CODE}"
-              test "$CODE" != "200"
               if [[ "$STAGING_AUTH_MODE" == "basic_auth" ]]; then
+                if [[ "$CODE" != "401" ]]; then
+                  echo "ERROR: Expected HTTP 401 Basic Auth on ${TARGET}, got ${CODE}" >&2
+                  exit 1
+                fi
                 grep -qiE '^x-robots-tag:.*noindex' "$HDR_FILE"
-              elif [[ "$CODE" == "302" ]]; then
-                grep -qiE '^location:[[:space:]]*https://[^/]*\.cloudflareaccess\.com/' "$HDR_FILE"
+              else
+                if [[ "$CODE" == "200" ]]; then
+                  echo "ERROR: Staging returned HTTP 200 without Zero Trust protection" >&2
+                  exit 1
+                fi
+                if [[ "$CODE" == "302" ]]; then
+                  grep -qiE '^location:[[:space:]]*https://[^/]*\.cloudflareaccess\.com/' "$HDR_FILE"
+                elif [[ "$CODE" != "401" && "$CODE" != "403" ]]; then
+                  echo "ERROR: Unexpected Zero Trust HTTP status ${CODE}" >&2
+                  exit 1
+                fi
               fi
             fi
             if [[ "$EXPECT_CF_RAY" == "true" ]]; then
@@ -552,13 +564,17 @@ jobs:
             fi
           else
             read -r -a routes <<< "${SMOKE_ROUTES}"
+            if (( ${#routes[@]} == 0 )); then
+              echo "ERROR: smoke_routes must not be empty" >&2
+              exit 1
+            fi
             for route in "${routes[@]}"; do
               if ! [[ "$route" =~ ^/[A-Za-z0-9_./?=\&%-]*$ ]]; then
                 echo "ERROR: Invalid smoke route '${route}'" >&2
                 exit 1
               fi
               TARGET="${SITE_URL%/}${route}"
-              CODE="$(curl -sS -L --proto-redir '=https,http' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+              CODE="$(curl -sS -L --proto '=https' --proto-redir '=https' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
                 --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -- "$TARGET")"
               echo "Prod smoke ${TARGET}: HTTP ${CODE}"
               test "$CODE" = "200"

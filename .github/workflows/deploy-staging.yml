@@ -497,10 +497,11 @@ jobs:
             } >> "$EXCLUDES_FILE"
           fi
 
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o BatchMode=yes -o ConnectTimeout=15)
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15"
           REMOTE_ABS="$REMOTE_PATH"
           if [[ "$REMOTE_ABS" != /* ]]; then
-            REMOTE_ABS="$($SSH_CMD -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            REMOTE_ABS="$(ssh "${SSH_OPTS[@]}" -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
               REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
               'bash -s' <<'REMOTE'
           set -euo pipefail

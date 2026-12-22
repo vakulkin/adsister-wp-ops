@@ -187,7 +187,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             RELEASE_INPUT="$(printf '%q' "$RELEASE_INPUT")" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
@@ -249,7 +249,11 @@ jobs:
           echo "==> Restoring snapshot ${RELEASE_DIR} -> ${PROD_PATH}..."
           for dir in plugins themes mu-plugins languages; do
             if [[ -d "${RELEASE_DIR}/wp-content/${dir}" ]]; then
-              rsync -rlt --delay-updates --delete-after --no-perms --no-owner --no-group --omit-dir-times \
+              if [[ -z "$(find "${RELEASE_DIR}/wp-content/${dir}" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]]; then
+                echo "ERROR: Refusing to restore empty snapshot directory ${RELEASE_DIR}/wp-content/${dir}" >&2
+                exit 1
+              fi
+              rsync -rlt --safe-links --delay-updates --delete-after --no-perms --no-owner --no-group --omit-dir-times \
                 --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
                 ${INC_ARGS[@]+"${INC_ARGS[@]}"} \
                 --exclude-from="$EXCLUDES_FILE" \
@@ -288,13 +292,17 @@ jobs:
           BODY_FILE="$(mktemp)"
           trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
           read -r -a routes <<< "${SMOKE_ROUTES}"
+          if (( ${#routes[@]} == 0 )); then
+            echo "ERROR: smoke_routes must not be empty" >&2
+            exit 1
+          fi
           for route in "${routes[@]}"; do
             if ! [[ "$route" =~ ^/[A-Za-z0-9_./?=\&%-]*$ ]]; then
               echo "ERROR: Invalid smoke route '${route}'" >&2
               exit 1
             fi
             TARGET="${SITE_URL%/}${route}"
-            HTTP_CODE="$(curl -sS -L --proto-redir '=https,http' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+            HTTP_CODE="$(curl -sS -L --proto '=https' --proto-redir '=https' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
               --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -- "$TARGET")"
             echo "Smoke check ${TARGET}: HTTP ${HTTP_CODE}"
             test "$HTTP_CODE" = "200"

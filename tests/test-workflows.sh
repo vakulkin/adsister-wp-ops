@@ -172,10 +172,29 @@ if grep -q 'sha256sum -c -' "${REPO_ROOT}/.github/workflows/ci.yml" && grep -q '
 else
 	fail "Missing SHA-256 checksum verification in ci.yml or self-ci.yml"
 fi
-if grep -q -- '--safe-links' "${REPO_ROOT}/.github/workflows/deploy-staging.yml" && grep -q -- '--safe-links' "${REPO_ROOT}/.github/workflows/deploy-prod.yml"; then
-	pass "Deploy workflows pass --safe-links to rsync"
+if grep -q -- '--safe-links' "${REPO_ROOT}/.github/workflows/deploy-staging.yml" && grep -q -- '--safe-links' "${REPO_ROOT}/.github/workflows/deploy-prod.yml" && grep -q -- '--safe-links' "${REPO_ROOT}/.github/workflows/rollback-prod.yml"; then
+	pass "Deploy and rollback workflows pass --safe-links to rsync"
 else
-	fail "Deploy workflows missing --safe-links in rsync"
+	fail "Deploy or rollback workflows missing --safe-links in rsync"
+fi
+SSH_NO_DD=""
+for wf in deploy-staging.yml deploy-prod.yml rollback-prod.yml wp-core-update.yml; do
+	hit="$(grep -nE '^[[:space:]]*"\$\{DEPLOY_SSH_USER\}@\$\{DEPLOY_SSH_HOST\}"' "${REPO_ROOT}/.github/workflows/${wf}" || true)"
+	if [[ -n "$hit" ]]; then
+		SSH_NO_DD="${SSH_NO_DD}${wf}:${hit}"$'\n'
+	fi
+done
+if [[ -z "$SSH_NO_DD" ]]; then
+	pass "All 4 SSH workflows pass -- before user@host"
+else
+	fail "SSH call missing -- before user@host: ${SSH_NO_DD}"
+fi
+if grep -q -- "--proto '=https' --proto-redir '=https'" "${REPO_ROOT}/.github/workflows/deploy-prod.yml" \
+	&& grep -q -- "--proto '=https' --proto-redir '=https'" "${REPO_ROOT}/.github/workflows/rollback-prod.yml" \
+	&& grep -q -- "--proto '=https' --proto-redir '=https'" "${REPO_ROOT}/.github/workflows/wp-core-update.yml"; then
+	pass "Prod smoke checks enforce HTTPS-only (--proto/--proto-redir)"
+else
+	fail "Prod smoke checks missing HTTPS-only --proto/--proto-redir"
 fi
 if grep -q 'for var in DEPLOY_SSH_USER DEPLOY_SSH_HOST;' "${REPO_ROOT}/.github/workflows/deploy-prod.yml"; then
 	pass "deploy-prod.yml validates DEPLOY_SSH_USER and DEPLOY_SSH_HOST"
