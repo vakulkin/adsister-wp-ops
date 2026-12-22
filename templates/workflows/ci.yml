@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [staging, main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: adsistercom/adsister-wp-ops/.github/workflows/ci.yml@v1
+    with:
+      php_version: '8.3'
+      lint_paths: 'wp-content/mu-plugins wp-content/themes/woodmart-child scripts tests tools'
+      gitleaks_targets: 'docs scripts .github tests tools wp-content/mu-plugins wp-content/themes/woodmart-child'
+      test_script: 'scripts/ci-test.sh'

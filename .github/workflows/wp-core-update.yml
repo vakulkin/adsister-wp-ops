@@ -1,0 +1,528 @@
+name: Reusable WordPress Core Update
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Target environment: staging or production'
+        type: string
+        required: true
+      version:
+        description: 'Target WordPress version (e.g. 6.7.2); empty for latest stable'
+        type: string
+        required: false
+        default: ''
+      locale:
+        description: 'Optional WP locale (e.g. pl_PL); uses core download --locale when set'
+        type: string
+        required: false
+        default: ''
+      confirm:
+        description: 'Must equal UPDATE-PROD when environment is production'
+        type: string
+        required: false
+        default: ''
+      allowed_prod_branch:
+        description: 'Branch allowed for production core updates'
+        type: string
+        required: false
+        default: 'main'
+      remote_path:
+        description: 'Absolute path to target WordPress root'
+        type: string
+        required: true
+      site_url:
+        description: 'Target site base URL'
+        type: string
+        required: true
+      wp_cli_cmd:
+        description: 'Remote WP-CLI command'
+        type: string
+        required: false
+        default: 'wp'
+      db_dump_mode:
+        description: 'Pre-update backup mode: mysqldump_cnf or wp_cli'
+        type: string
+        required: false
+        default: 'mysqldump_cnf'
+      db_cnf_path:
+        description: 'Remote MySQL option file path (chmod 600)'
+        type: string
+        required: false
+        default: '$HOME/.config/backup/wp.my.cnf'
+      db_name:
+        description: 'Optional explicit DB name (auto-detected via WP-CLI if empty)'
+        type: string
+        required: false
+        default: ''
+      backup_dir:
+        description: 'Remote backup directory for pre-update DB dumps'
+        type: string
+        required: false
+        default: '$HOME/backups/core-update'
+      min_dump_bytes:
+        description: 'Minimum valid compressed DB dump size in bytes'
+        type: number
+        required: false
+        default: 1048576
+      backup_keep_count:
+        description: 'Number of pre-update DB dumps to retain'
+        type: number
+        required: false
+        default: 5
+      staging_auth_mode:
+        description: 'Staging unauthenticated guard: basic_auth or cf_zero_trust'
+        type: string
+        required: false
+        default: 'basic_auth'
+      smoke_routes:
+        description: 'Space-separated routes to check on production'
+        type: string
+        required: false
+        default: '/'
+      expect_cf_ray:
+        description: 'Require cf-ray header on HTTP smoke checks'
+        type: boolean
+        required: false
+        default: false
+      expect_ext_object_cache:
+        description: 'Assert wp_using_ext_object_cache() === true after production core update'
+        type: boolean
+        required: false
+        default: false
+      purge_litespeed:
+        description: 'Run wp litespeed-purge all on production'
+        type: boolean
+        required: false
+        default: true
+      verify_checksums:
+        description: 'Run wp core verify-checksums after update'
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      DEPLOY_SSH_KEY:
+        required: true
+      DEPLOY_SSH_HOST:
+        required: true
+      DEPLOY_SSH_PORT:
+        required: false
+      DEPLOY_SSH_USER:
+        required: true
+      DEPLOY_SSH_KNOWN_HOSTS:
+        required: true
+      STAGING_BASIC_AUTH:
+        required: false
+      CF_ACCESS_CLIENT_ID:
+        required: false
+      CF_ACCESS_CLIENT_SECRET:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  update-core:
+    name: Update WordPress Core (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.site_url }}
+    timeout-minutes: 25
+
+    steps:
+      - name: Validate inputs and Production guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_ENV: ${{ inputs.environment }}
+          ALLOWED_PROD_BRANCH: ${{ inputs.allowed_prod_branch }}
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_LOCALE: ${{ inputs.locale }}
+          DB_DUMP_MODE: ${{ inputs.db_dump_mode }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          BACKUP_DIR: ${{ inputs.backup_dir }}
+          DB_CNF_PATH: ${{ inputs.db_cnf_path }}
+          SITE_URL: ${{ inputs.site_url }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "ERROR: Core update must run via workflow_dispatch (got '${EVENT_NAME}')" >&2
+            exit 1
+          fi
+          case "$TARGET_ENV" in
+            staging|production) ;;
+            *) echo "ERROR: Invalid environment '${TARGET_ENV}'" >&2; exit 1 ;;
+          esac
+          if [[ "$TARGET_ENV" == "production" ]]; then
+            if [[ "$REF_NAME" != "$ALLOWED_PROD_BRANCH" ]]; then
+              echo "ERROR: Production core update must run from branch '${ALLOWED_PROD_BRANCH}' (got '${REF_NAME}')" >&2
+              exit 1
+            fi
+            if [[ "$CONFIRM_INPUT" != "UPDATE-PROD" ]]; then
+              echo "ERROR: Production core update requires confirm == 'UPDATE-PROD'" >&2
+              exit 1
+            fi
+          fi
+          validate_safe_path() {
+            local label="$1" val="$2"
+            if ! [[ "$val" =~ ^(\$HOME/|~/|/)[A-Za-z0-9_./-]+$ ]] || [[ "$val" == *..* ]]; then
+              echo "ERROR: Unsafe ${label} '${val}'" >&2
+              exit 1
+            fi
+          }
+          validate_safe_path "remote_path" "$REMOTE_PATH"
+          validate_safe_path "backup_dir" "$BACKUP_DIR"
+          validate_safe_path "db_cnf_path" "$DB_CNF_PATH"
+          if ! [[ "$SITE_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]*)?$ ]]; then
+            echo "ERROR: Invalid site_url '${SITE_URL}' (must use https://)" >&2
+            exit 1
+          fi
+          if ! [[ "${TARGET_VERSION:-}" =~ ^$|^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "ERROR: Invalid version '${TARGET_VERSION}'" >&2
+            exit 1
+          fi
+          if ! [[ "${TARGET_LOCALE:-}" =~ ^$|^[a-z]{2}(_[A-Z]{2})?$ ]]; then
+            echo "ERROR: Invalid locale '${TARGET_LOCALE}'" >&2
+            exit 1
+          fi
+          case "$DB_DUMP_MODE" in
+            mysqldump_cnf|wp_cli) ;;
+            *) echo "ERROR: Invalid db_dump_mode '${DB_DUMP_MODE}'" >&2; exit 1 ;;
+          esac
+          if ! [[ "$WP_CLI_CMD" =~ ^[a-zA-Z0-9_./\ =\$:-]+$ ]]; then
+            echo "ERROR: Unsafe characters in wp_cli_cmd" >&2
+            exit 1
+          fi
+          echo "OK: Core update inputs validated (env=${TARGET_ENV}, version=${TARGET_VERSION:-latest}, locale=${TARGET_LOCALE:-default})"
+
+      - name: Setup SSH
+        id: ssh_setup
+        shell: bash
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          for var in DEPLOY_SSH_KEY DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KNOWN_HOSTS; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "ERROR: Missing required secret ${var}" >&2
+              exit 1
+            fi
+          done
+          PORT="${DEPLOY_SSH_PORT:-22}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Invalid DEPLOY_SSH_PORT '${PORT}'" >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          (umask 077 && printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key")
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+          echo "SSH_PORT=${PORT}" >> "$GITHUB_ENV"
+
+      - name: Pre-update DB backup
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          TARGET_ENV: ${{ inputs.environment }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          DB_DUMP_MODE: ${{ inputs.db_dump_mode }}
+          DB_CNF_PATH: ${{ inputs.db_cnf_path }}
+          DB_NAME: ${{ inputs.db_name }}
+          BACKUP_DIR: ${{ inputs.backup_dir }}
+          MIN_DUMP_BYTES: ${{ inputs.min_dump_bytes }}
+          BACKUP_KEEP_COUNT: ${{ inputs.backup_keep_count }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            TARGET_ENV="$(printf '%q' "$TARGET_ENV")" \
+            REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+            WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
+            DB_DUMP_MODE="$(printf '%q' "$DB_DUMP_MODE")" \
+            DB_CNF_PATH="$(printf '%q' "$DB_CNF_PATH")" \
+            DB_NAME="$(printf '%q' "$DB_NAME")" \
+            BACKUP_DIR="$(printf '%q' "$BACKUP_DIR")" \
+            MIN_DUMP_BYTES="$(printf '%q' "$MIN_DUMP_BYTES")" \
+            BACKUP_KEEP_COUNT="$(printf '%q' "$BACKUP_KEEP_COUNT")" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"
+          umask 077
+
+          expand_home() {
+            case "$1" in
+              '$HOME'/*) printf '%s/%s' "$HOME" "${1#\$HOME/}" ;;
+              '~'/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+              '$HOME'|'~') printf '%s' "$HOME" ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+
+          R_PATH="$(expand_home "$REMOTE_PATH")"
+          B_DIR="$(expand_home "$BACKUP_DIR")"
+          CNF_FILE="$(expand_home "$DB_CNF_PATH")"
+          WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"
+          read -r -a WP_ARR <<< "$WP_EXPANDED"
+
+          mkdir -p "$B_DIR"
+          chmod 700 "$B_DIR"
+          DUMP_FILE="${B_DIR}/pre_core_${TARGET_ENV}_$(date -u +%Y%m%d_%H%M%S).sql.gz"
+          TMP_FILE="${DUMP_FILE}.tmp"
+          trap 'rm -f "$TMP_FILE"' EXIT
+
+          if [[ "$DB_DUMP_MODE" == "mysqldump_cnf" ]]; then
+            test -f "$CNF_FILE" || { echo "ERROR: Missing DB cnf file: $CNF_FILE" >&2; exit 1; }
+            TARGET_DB="${DB_NAME}"
+            if [[ -z "$TARGET_DB" ]]; then
+              TARGET_DB="$("${WP_ARR[@]}" --path="$R_PATH" --skip-plugins --skip-themes eval 'echo DB_NAME;')"
+            fi
+            test -n "$TARGET_DB" || { echo "ERROR: Empty DB name" >&2; exit 1; }
+            mysqldump --defaults-extra-file="$CNF_FILE" \
+              --single-transaction --quick --no-tablespaces \
+              --default-character-set=utf8mb4 --hex-blob \
+              --routines --triggers --max-allowed-packet=64M \
+              -- "$TARGET_DB" | gzip -c > "$TMP_FILE"
+          else
+            "${WP_ARR[@]}" --path="$R_PATH" db export - \
+              --single-transaction --quick --skip-plugins --skip-themes \
+              | gzip -c > "$TMP_FILE"
+          fi
+
+          gzip -t "$TMP_FILE"
+          gzip -dc "$TMP_FILE" | tail -n 20 | grep -Fq -- "-- Dump completed"
+          SIZE="$(stat -c '%s' "$TMP_FILE")"
+          if (( SIZE < MIN_DUMP_BYTES )); then
+            echo "ERROR: Pre-update backup too small (${SIZE} < ${MIN_DUMP_BYTES})" >&2
+            exit 1
+          fi
+          chmod 600 "$TMP_FILE"
+          mv "$TMP_FILE" "$DUMP_FILE"
+          TAIL_START=$((BACKUP_KEEP_COUNT + 1))
+          ls -1t "${B_DIR}/pre_core_${TARGET_ENV}_"*.sql.gz 2>/dev/null | tail -n "+${TAIL_START}" | xargs -r rm -f
+          echo "OK: Pre-update backup verified: ${DUMP_FILE} (${SIZE} bytes)"
+          REMOTE
+
+      - name: Update WordPress core, DB & languages
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          TARGET_ENV: ${{ inputs.environment }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          TARGET_VERSION: ${{ inputs.version }}
+          TARGET_LOCALE: ${{ inputs.locale }}
+          PURGE_LITESPEED: ${{ inputs.purge_litespeed }}
+          VERIFY_CHECKSUMS: ${{ inputs.verify_checksums }}
+          EXPECT_EXT_OBJECT_CACHE: ${{ inputs.expect_ext_object_cache }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            TARGET_ENV="$(printf '%q' "$TARGET_ENV")" \
+            REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+            WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
+            TARGET_VERSION="$(printf '%q' "$TARGET_VERSION")" \
+            TARGET_LOCALE="$(printf '%q' "$TARGET_LOCALE")" \
+            PURGE_LITESPEED="$(printf '%q' "$PURGE_LITESPEED")" \
+            VERIFY_CHECKSUMS="$(printf '%q' "$VERIFY_CHECKSUMS")" \
+            EXPECT_EXT_OBJECT_CACHE="$(printf '%q' "$EXPECT_EXT_OBJECT_CACHE")" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"
+          export LC_ALL=C.UTF-8
+          expand_home() {
+            case "$1" in
+              '$HOME'/*) printf '%s/%s' "$HOME" "${1#\$HOME/}" ;;
+              '~'/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+              '$HOME'|'~') printf '%s' "$HOME" ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          R_PATH="$(expand_home "$REMOTE_PATH")"
+          WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"
+          read -r -a WP_ARR <<< "$WP_EXPANDED"
+
+          cleanup() {
+            if [[ "$TARGET_ENV" == "production" ]]; then
+              "${WP_ARR[@]}" --path="$R_PATH" maintenance-mode deactivate --skip-plugins --skip-themes || true
+              rm -f "${R_PATH%/}/.maintenance"
+            fi
+          }
+          trap cleanup EXIT
+
+          echo "Before: $("${WP_ARR[@]}" --path="$R_PATH" core version --skip-plugins --skip-themes)"
+          if [[ "$TARGET_ENV" == "production" ]]; then
+            "${WP_ARR[@]}" --path="$R_PATH" maintenance-mode activate --skip-plugins --skip-themes
+          fi
+
+          if [[ -n "${TARGET_LOCALE:-}" ]]; then
+            if [[ -n "${TARGET_VERSION:-}" ]]; then
+              "${WP_ARR[@]}" --path="$R_PATH" core download --locale="$TARGET_LOCALE" --version="$TARGET_VERSION" --force --skip-content
+            else
+              "${WP_ARR[@]}" --path="$R_PATH" core download --locale="$TARGET_LOCALE" --force --skip-content
+            fi
+          else
+            if [[ -n "${TARGET_VERSION:-}" ]]; then
+              "${WP_ARR[@]}" --path="$R_PATH" core update --version="$TARGET_VERSION"
+            else
+              "${WP_ARR[@]}" --path="$R_PATH" core update
+            fi
+          fi
+
+          "${WP_ARR[@]}" --path="$R_PATH" core update-db --skip-plugins --skip-themes
+          "${WP_ARR[@]}" --path="$R_PATH" language core update || true
+          if [[ "$VERIFY_CHECKSUMS" == "true" ]]; then
+            "${WP_ARR[@]}" --path="$R_PATH" core verify-checksums --skip-plugins --skip-themes
+          fi
+          rm -f "${R_PATH%/}/xmlrpc.php" "${R_PATH%/}/readme.html" "${R_PATH%/}/license.txt"
+          if [[ "$TARGET_ENV" == "production" && "$PURGE_LITESPEED" == "true" ]]; then
+            "${WP_ARR[@]}" --path="$R_PATH" litespeed-purge all --skip-themes || true
+          fi
+          "${WP_ARR[@]}" --path="$R_PATH" cache flush --skip-plugins --skip-themes || true
+          if [[ "$TARGET_ENV" == "production" && "$EXPECT_EXT_OBJECT_CACHE" == "true" ]]; then
+            "${WP_ARR[@]}" --path="$R_PATH" eval '
+              if ( ! wp_using_ext_object_cache() ) {
+                fwrite( STDERR, "ERROR: ext_object_cache is false\n" );
+                exit( 1 );
+              }
+              echo "EXT_OBJECT_CACHE=OK\n";
+            '
+          fi
+          echo "After: $("${WP_ARR[@]}" --path="$R_PATH" core version --skip-plugins --skip-themes)"
+          REMOTE
+
+      - name: Ensure maintenance mode deactivated (production)
+        if: always() && steps.ssh_setup.outcome == 'success' && inputs.environment == 'production'
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+            WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"
+          case "$REMOTE_PATH" in
+            '$HOME'/*) R_PATH="$HOME/${REMOTE_PATH#\$HOME/}" ;;
+            '~'/*) R_PATH="$HOME/${REMOTE_PATH#\~/}" ;;
+            '$HOME'|'~') R_PATH="$HOME" ;;
+            *) R_PATH="$REMOTE_PATH" ;;
+          esac
+          WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"
+          read -r -a WP_ARR <<< "$WP_EXPANDED"
+          "${WP_ARR[@]}" --path="$R_PATH" maintenance-mode deactivate --skip-plugins --skip-themes || true
+          rm -f "${R_PATH%/}/.maintenance"
+          REMOTE
+
+      - name: Smoke check
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          SITE_URL: ${{ inputs.site_url }}
+          STAGING_AUTH_MODE: ${{ inputs.staging_auth_mode }}
+          SMOKE_ROUTES: ${{ inputs.smoke_routes }}
+          EXPECT_CF_RAY: ${{ inputs.expect_cf_ray }}
+          STAGING_BASIC_AUTH: ${{ secrets.STAGING_BASIC_AUTH }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          HDR_FILE="$(mktemp)"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
+          curl_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+          if [[ "$TARGET_ENV" == "staging" ]]; then
+            TARGET="${SITE_URL%/}/"
+            if [[ "$STAGING_AUTH_MODE" == "basic_auth" && -n "${STAGING_BASIC_AUTH:-}" ]]; then
+              CODE="$(printf 'user = "%s"\n' "$(curl_esc "$STAGING_BASIC_AUTH")" \
+                | curl -sS -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' --max-time 25 \
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+              echo "Staging auth status: ${CODE}"
+              test "$CODE" = "200"
+              grep -qiE '^x-robots-tag:.*noindex' "$HDR_FILE"
+              grep -qi '</html>' "$BODY_FILE"
+              if grep -Eqi '(Fatal error:|Parse error:|There has been a critical error|Wystąpił błąd krytyczny|Error establishing a database connection)' "$BODY_FILE"; then
+                echo "ERROR: Fatal/Critical/DB error detected on ${TARGET}" >&2
+                exit 1
+              fi
+            elif [[ "$STAGING_AUTH_MODE" == "cf_zero_trust" && -n "${CF_ACCESS_CLIENT_ID:-}" && -n "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
+              CODE="$(printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' \
+                  "$(curl_esc "$CF_ACCESS_CLIENT_ID")" "$(curl_esc "$CF_ACCESS_CLIENT_SECRET")" \
+                | curl -sS -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' --max-time 25 \
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+              echo "Staging Zero Trust status: ${CODE}"
+              test "$CODE" = "200"
+              grep -qiE '^x-robots-tag:.*noindex' "$HDR_FILE"
+              grep -qi '</html>' "$BODY_FILE"
+              if grep -Eqi '(Fatal error:|Parse error:|There has been a critical error|Wystąpił błąd krytyczny|Error establishing a database connection)' "$BODY_FILE"; then
+                echo "ERROR: Fatal/Critical/DB error detected on ${TARGET}" >&2
+                exit 1
+              fi
+            else
+              CODE="$(curl -sS -o /dev/null -D "$HDR_FILE" -w '%{http_code}' --max-time 20 \
+                --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
+              echo "Staging unauthenticated guard status: ${CODE}"
+              test "$CODE" != "200"
+            fi
+            if [[ "$EXPECT_CF_RAY" == "true" ]]; then
+              grep -qi '^cf-ray:' "$HDR_FILE"
+            fi
+          else
+            read -r -a routes <<< "${SMOKE_ROUTES}"
+            for route in "${routes[@]}"; do
+              TARGET="${SITE_URL%/}${route}"
+              CODE="$(curl -sS -L -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+                --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
+              echo "Prod smoke ${TARGET}: HTTP ${CODE}"
+              test "$CODE" = "200"
+              if [[ "$route" != /wp-json* ]]; then
+                grep -qi '</html>' "$BODY_FILE"
+                if grep -Eqi '(Fatal error:|Parse error:|There has been a critical error|Wystąpił błąd krytyczny|Error establishing a database connection)' "$BODY_FILE"; then
+                  echo "ERROR: Fatal/Critical/DB error detected on ${TARGET}" >&2
+                  exit 1
+                fi
+              fi
+              if [[ "$EXPECT_CF_RAY" == "true" ]]; then
+                grep -qi '^cf-ray:' "$HDR_FILE"
+              fi
+            done
+          fi
+          echo "OK: Core update smoke check passed"
+
+      - name: Cleanup SSH key
+        if: always()
+        shell: bash
+        run: rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"

@@ -1,0 +1,219 @@
+name: Reusable CI
+
+on:
+  workflow_call:
+    inputs:
+      php_version:
+        description: 'PHP version for syntax lint and tests'
+        type: string
+        required: false
+        default: '8.3'
+      php_extensions:
+        description: 'Comma-separated PHP extensions to enable'
+        type: string
+        required: false
+        default: 'pdo_sqlite, sqlite3, mbstring, curl, json'
+      lint_paths:
+        description: 'Space-separated directories/files to run php -l on (existing paths only)'
+        type: string
+        required: false
+        default: 'wp-content/mu-plugins wp-content/themes scripts tests tools'
+      extra_forbidden_regex:
+        description: 'Optional extra extended regex appended to the forbidden tracked-path guard'
+        type: string
+        required: false
+        default: ''
+      run_gitleaks:
+        description: 'Run gitleaks secret scan against target dirs and commit range'
+        type: boolean
+        required: false
+        default: true
+      gitleaks_version:
+        description: 'Pinned gitleaks release version'
+        type: string
+        required: false
+        default: '8.30.1'
+      gitleaks_targets:
+        description: 'Space-separated directories to scan with gitleaks --no-git'
+        type: string
+        required: false
+        default: 'docs scripts .github tests tools wp-content/mu-plugins'
+      verify_vendor_gitignores:
+        description: 'Fail if a plugin .gitignore hides shipped vendor/ or vendor_prefixed/ directories'
+        type: boolean
+        required: false
+        default: true
+      test_script:
+        description: 'Optional repo-relative shell script executing project tests'
+        type: string
+        required: false
+        default: 'scripts/ci-test.sh'
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        type: number
+        required: false
+        default: 15
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-test:
+    name: Validate, Lint & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject embedded gitlinks (mode 160000)
+        shell: bash
+        run: |
+          set -euo pipefail
+          gitlinks="$(git ls-files -s | awk '$1 == "160000" { print $4 }')"
+          if [[ -n "$gitlinks" ]]; then
+            echo "ERROR: Embedded gitlinks (160000) are forbidden:" >&2
+            echo "$gitlinks" >&2
+            exit 1
+          fi
+          echo "OK: 0 embedded gitlinks"
+
+      - name: Reject forbidden B-Strict tracked paths
+        shell: bash
+        env:
+          EXTRA_FORBIDDEN_REGEX: ${{ inputs.extra_forbidden_regex }}
+        run: |
+          set -euo pipefail
+          BASE_PATTERN='^(wp-admin/|wp-includes/|wp-config(-local)?\.php$|_audit/|index\.php$|xmlrpc\.php$|readme\.html$|license\.txt$)|(^|/)\.htaccess$|(^|/)\.htpasswd$|(^|/)\.env(\.|$)|^wp-content/(uploads|cache|litespeed|wflogs|upgrade|upgrade-temp-backup|ai1wm-backups|pwaforwp-private)/|^wp-content/(object-cache|advanced-cache)\.php$|(^|/)dummy-data/|\.(zip|tar|tar\.gz|tgz|sql|sql\.gz|my\.cnf|log|pem|key|p12|po~)$'
+          if [[ -n "${EXTRA_FORBIDDEN_REGEX:-}" ]]; then
+            FULL_PATTERN="(${BASE_PATTERN})|(${EXTRA_FORBIDDEN_REGEX})"
+          else
+            FULL_PATTERN="${BASE_PATTERN}"
+          fi
+          forbidden="$(git ls-files | grep -E "$FULL_PATTERN" | grep -Ev '^wp-content/plugins/(litespeed-cache/src/data_structure/[^/]+\.sql|wordfence/(vendor/wordfence/wf-waf/src/(rules\.key|falsepositive\.key|cacert\.pem)|lib/noc1\.key))$' || true)"
+          if [[ -n "$forbidden" ]]; then
+            echo "ERROR: Forbidden B-Strict paths are tracked in Git:" >&2
+            echo "$forbidden" >&2
+            exit 1
+          fi
+          echo "OK: 0 forbidden tracked paths"
+
+      - name: Check plugin .gitignore files do not hide shipped vendor/
+        if: ${{ inputs.verify_vendor_gitignores }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad_ignores="$(git ls-files | grep -E '^wp-content/plugins/[^/]+/(vendor_prefixed/)?\.gitignore$' | while IFS= read -r f; do
+            dir="$(dirname "$f")"
+            if [[ -d "$dir/vendor" || -d "$dir/vendor_prefixed" || "$(basename "$dir")" == "vendor_prefixed" ]]; then
+              echo "$f"
+            fi
+          done || true)"
+          if [[ -n "$bad_ignores" ]]; then
+            echo "ERROR: Plugin .gitignore may hide shipped vendor/ or vendor_prefixed/ files:" >&2
+            echo "$bad_ignores" >&2
+            exit 1
+          fi
+          echo "OK: No conflicting plugin vendor .gitignore files"
+
+      - name: Run gitleaks secret scan
+        if: ${{ inputs.run_gitleaks }}
+        shell: bash
+        env:
+          GITLEAKS_VERSION: ${{ inputs.gitleaks_version }}
+          GITLEAKS_TARGETS: ${{ inputs.gitleaks_targets }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$GITLEAKS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid gitleaks_version '$GITLEAKS_VERSION'" >&2
+            exit 1
+          fi
+          GITLEAKS_BIN="${RUNNER_TEMP}/gitleaks"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C "${RUNNER_TEMP}" gitleaks
+          chmod +x "${GITLEAKS_BIN}"
+
+          read -r -a targets <<< "${GITLEAKS_TARGETS}"
+          for target in "${targets[@]}"; do
+            if [[ -d "$target" || -f "$target" ]]; then
+              echo "Scanning ${target}..."
+              "${GITLEAKS_BIN}" detect --no-git --redact --no-banner --source "$target"
+            fi
+          done
+
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" && -n "${GITHUB_BASE_REF:-}" ]] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
+            "${GITLEAKS_BIN}" git --redact --no-banner --log-opts="origin/${GITHUB_BASE_REF}..HEAD" .
+          elif [[ -n "${GITHUB_BEFORE_SHA:-}" && "$GITHUB_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${GITHUB_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            "${GITLEAKS_BIN}" git --redact --no-banner --log-opts="${GITHUB_BEFORE_SHA}..${GITHUB_SHA}" .
+          fi
+          echo "OK: gitleaks secret scan passed"
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+          extensions: ${{ inputs.php_extensions }}
+          coverage: none
+
+      - name: Parallel PHP syntax lint
+        shell: bash
+        env:
+          LINT_PATHS: ${{ inputs.lint_paths }}
+        run: |
+          set -euo pipefail
+          read -r -a candidates <<< "${LINT_PATHS}"
+          existing=()
+          for p in "${candidates[@]}"; do
+            if [[ -e "$p" ]]; then
+              existing+=("$p")
+            fi
+          done
+          if (( ${#existing[@]} == 0 )); then
+            echo "SKIP: No matching lint_paths exist in repository."
+            exit 0
+          fi
+          find "${existing[@]}" \( -name vendor -o -name node_modules \) -prune -o -type f -name '*.php' -print0 \
+            | xargs -0 -r -n1 -P4 sh -c 'out=$(php -l "$1" 2>&1) || { echo "$out" >&2; exit 1; }' _
+          echo "OK: Parallel PHP lint passed"
+
+      - name: Shell script syntax check (bash -n)
+        shell: bash
+        run: |
+          set -euo pipefail
+          checked=0
+          for dir in scripts tests; do
+            if [[ -d "$dir" ]]; then
+              while IFS= read -r -d '' sh_file; do
+                bash -n "$sh_file"
+                checked=$((checked + 1))
+              done < <(find "$dir" -type f -name '*.sh' -print0)
+            fi
+          done
+          echo "OK: bash -n passed (${checked} files)"
+
+      - name: Run project test script
+        shell: bash
+        env:
+          TEST_SCRIPT: ${{ inputs.test_script }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TEST_SCRIPT:-}" ]]; then
+            echo "SKIP: test_script is empty."
+            exit 0
+          fi
+          if [[ ! -f "$TEST_SCRIPT" ]]; then
+            echo "SKIP: ${TEST_SCRIPT} not found in repository."
+            exit 0
+          fi
+          bash "$TEST_SCRIPT"

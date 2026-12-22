@@ -1,0 +1,49 @@
+name: Deploy Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type DEPLOY-PROD to confirm Production deploy from main'
+        type: string
+        required: true
+      maintenance_mode:
+        description: 'Activate WP maintenance mode during apply'
+        type: boolean
+        required: false
+        default: false
+      run_db_updates:
+        description: 'Force wp core update-db and wp wc update'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-prod:
+    uses: adsistercom/adsister-wp-ops/.github/workflows/deploy-prod.yml@v1
+    with:
+      confirm: ${{ inputs.confirm }}
+      remote_path: '/home/deployuser/example.com/public_html'
+      site_url: 'https://example.com'
+      wp_cli_cmd: 'wp'
+      deploy_strategy: 'two_phase_hardlink'
+      maintenance_mode: ${{ inputs.maintenance_mode || false }}
+      run_db_updates: ${{ inputs.run_db_updates || false }}
+      db_dump_mode: 'mysqldump_cnf'
+      db_cnf_path: '$HOME/.config/backup/wp.my.cnf'
+      min_dump_bytes: 1048576
+      smoke_routes: '/ /cart/'
+      expect_cf_ray: false
+      expect_ext_object_cache: false
+      purge_litespeed: true
+      test_script: 'scripts/ci-test.sh'
+    # Explicit mapping required for cross-organization reusable workflows (secrets: inherit is disallowed cross-org).
+    secrets:
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+      DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+      DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+      DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}

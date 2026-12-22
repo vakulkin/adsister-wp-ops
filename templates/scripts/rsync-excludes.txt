@@ -1,0 +1,16 @@
+# Site-specific rsync exclusions appended to adsister-wp-ops base B-Strict excludes.
+# Leave only patterns unique to this site.
+
+# Example: Hosting-managed system MU-plugins
+# hostinger-auto-updates.php
+# hostinger-preview-domain.php
+
+# Example: Theme demo assets
+# woodmart/inc/admin/modules/import/dummy-data/
+
+# Example: Plugin runtime logs or vendor directories
+# some-plugin/logs/
+# my-plugin/vendor/
+
+# Example: Standalone sub-repository inside docroot
+# companion-bot/

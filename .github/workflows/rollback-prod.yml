@@ -1,0 +1,302 @@
+name: Reusable Rollback Production
+
+on:
+  workflow_call:
+    inputs:
+      confirm:
+        description: 'Must equal ROLLBACK-PROD'
+        type: string
+        required: true
+      release:
+        description: "Release snapshot name under releases_root or 'latest'"
+        type: string
+        required: false
+        default: 'latest'
+      environment:
+        description: 'GitHub Environment name for Production'
+        type: string
+        required: false
+        default: 'production'
+      remote_path:
+        description: 'Absolute path to Production WordPress root'
+        type: string
+        required: true
+      site_url:
+        description: 'Production base URL'
+        type: string
+        required: true
+      wp_cli_cmd:
+        description: 'Remote WP-CLI command'
+        type: string
+        required: false
+        default: 'wp'
+      releases_root:
+        description: 'Remote directory storing cp -al code release snapshots'
+        type: string
+        required: false
+        default: '$HOME/releases/prod'
+      deploy_cache_dir:
+        description: 'Fallback off-docroot directory containing rsync-excludes.txt'
+        type: string
+        required: false
+        default: '$HOME/deploy-cache/prod'
+      smoke_routes:
+        description: 'Space-separated routes to smoke check'
+        type: string
+        required: false
+        default: '/'
+      expect_cf_ray:
+        description: 'Require cf-ray header on HTTP smoke checks'
+        type: boolean
+        required: false
+        default: false
+      expect_ext_object_cache:
+        description: 'Assert wp_using_ext_object_cache() === true after rollback'
+        type: boolean
+        required: false
+        default: false
+      purge_litespeed:
+        description: 'Run wp litespeed-purge all after rollback'
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      DEPLOY_SSH_KEY:
+        required: true
+      DEPLOY_SSH_HOST:
+        required: true
+      DEPLOY_SSH_PORT:
+        required: false
+      DEPLOY_SSH_USER:
+        required: true
+      DEPLOY_SSH_KNOWN_HOSTS:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Rollback Production Code
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.site_url }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate Production rollback guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+          RELEASE_INPUT: ${{ inputs.release }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          RELEASES_ROOT: ${{ inputs.releases_root }}
+          DEPLOY_CACHE_DIR: ${{ inputs.deploy_cache_dir }}
+          SITE_URL: ${{ inputs.site_url }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "ERROR: Rollback must run via workflow_dispatch (got '${EVENT_NAME}')" >&2
+            exit 1
+          fi
+          if [[ "$CONFIRM_INPUT" != "ROLLBACK-PROD" ]]; then
+            echo "ERROR: Confirmation input must equal 'ROLLBACK-PROD'" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_INPUT" != "latest" ]] && ! [[ "$RELEASE_INPUT" =~ ^[0-9]{8}_[0-9]{6}_[0-9a-fA-F]{7,40}$ ]]; then
+            echo "ERROR: Invalid release identifier '${RELEASE_INPUT}'" >&2
+            exit 1
+          fi
+          validate_safe_path() {
+            local label="$1" val="$2"
+            if ! [[ "$val" =~ ^(\$HOME/|~/|/)[A-Za-z0-9_./-]+$ ]] || [[ "$val" == *..* ]]; then
+              echo "ERROR: Unsafe ${label} '${val}'" >&2
+              exit 1
+            fi
+          }
+          validate_safe_path "remote_path" "$REMOTE_PATH"
+          validate_safe_path "releases_root" "$RELEASES_ROOT"
+          validate_safe_path "deploy_cache_dir" "$DEPLOY_CACHE_DIR"
+          if ! [[ "$SITE_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]*)?$ ]]; then
+            echo "ERROR: Invalid site_url '${SITE_URL}' (must use https://)" >&2
+            exit 1
+          fi
+          if ! [[ "$WP_CLI_CMD" =~ ^[a-zA-Z0-9_./\ =\$:-]+$ ]]; then
+            echo "ERROR: Unsafe characters in wp_cli_cmd" >&2
+            exit 1
+          fi
+          echo "OK: Rollback guard passed (release=${RELEASE_INPUT})"
+
+      - name: Setup SSH
+        shell: bash
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          for var in DEPLOY_SSH_KEY DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KNOWN_HOSTS; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "ERROR: Missing required secret ${var}" >&2
+              exit 1
+            fi
+          done
+          PORT="${DEPLOY_SSH_PORT:-22}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Invalid DEPLOY_SSH_PORT '${PORT}'" >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          (umask 077 && printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key")
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+          echo "SSH_PORT=${PORT}" >> "$GITHUB_ENV"
+
+      - name: Restore snapshot & flush caches
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          RELEASE_INPUT: ${{ inputs.release }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          RELEASES_ROOT: ${{ inputs.releases_root }}
+          DEPLOY_CACHE_DIR: ${{ inputs.deploy_cache_dir }}
+          PURGE_LITESPEED: ${{ inputs.purge_litespeed }}
+          EXPECT_EXT_OBJECT_CACHE: ${{ inputs.expect_ext_object_cache }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            RELEASE_INPUT="$(printf '%q' "$RELEASE_INPUT")" \
+            REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+            WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
+            RELEASES_ROOT="$(printf '%q' "$RELEASES_ROOT")" \
+            DEPLOY_CACHE_DIR="$(printf '%q' "$DEPLOY_CACHE_DIR")" \
+            PURGE_LITESPEED="$(printf '%q' "$PURGE_LITESPEED")" \
+            EXPECT_EXT_OBJECT_CACHE="$(printf '%q' "$EXPECT_EXT_OBJECT_CACHE")" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"
+          export LC_ALL=C.UTF-8
+
+          expand_home() {
+            case "$1" in
+              '$HOME'/*) printf '%s/%s' "$HOME" "${1#\$HOME/}" ;;
+              '~'/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+              '$HOME'|'~') printf '%s' "$HOME" ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+
+          PROD_PATH="$(expand_home "$REMOTE_PATH")"
+          REL_ROOT="$(expand_home "$RELEASES_ROOT")"
+          CACHE_PATH="$(expand_home "$DEPLOY_CACHE_DIR")"
+          WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"
+          read -r -a WP_ARR <<< "$WP_EXPANDED"
+
+          if [[ "${RELEASE_INPUT:-latest}" == "latest" ]]; then
+            TARGET_NAME="$(find "$REL_ROOT" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; 2>/dev/null | grep -E '^[0-9]{8}_[0-9]{6}_[0-9a-fA-F]{7,40}$' | sort -r | head -n 1 || true)"
+            test -n "$TARGET_NAME" || { echo "ERROR: No release snapshots found in ${REL_ROOT}" >&2; exit 1; }
+          else
+            if ! [[ "$RELEASE_INPUT" =~ ^[0-9]{8}_[0-9]{6}_[0-9a-fA-F]{7,40}$ ]]; then
+              echo "ERROR: Invalid release identifier '${RELEASE_INPUT}'" >&2
+              exit 1
+            fi
+            TARGET_NAME="$RELEASE_INPUT"
+          fi
+          export TARGET_NAME
+
+          RELEASE_DIR="${REL_ROOT}/${TARGET_NAME}"
+          test -d "$RELEASE_DIR" || { echo "ERROR: Snapshot not found: ${RELEASE_DIR}" >&2; exit 1; }
+
+          if [[ -f "${RELEASE_DIR}/rsync-excludes.txt" ]]; then
+            EXCLUDES_FILE="${RELEASE_DIR}/rsync-excludes.txt"
+          elif [[ -f "${CACHE_PATH}/rsync-excludes.txt" ]]; then
+            EXCLUDES_FILE="${CACHE_PATH}/rsync-excludes.txt"
+          else
+            echo "ERROR: Missing rsync-excludes.txt in snapshot and deploy cache" >&2
+            exit 1
+          fi
+
+          echo "==> Restoring snapshot ${RELEASE_DIR} -> ${PROD_PATH}..."
+          for dir in plugins themes mu-plugins languages; do
+            if [[ -d "${RELEASE_DIR}/wp-content/${dir}" ]]; then
+              rsync -rlt --delay-updates --delete-after --no-perms --no-owner --no-group --omit-dir-times \
+                --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
+                --include='litespeed-cache/src/data_structure/*.sql' \
+                --include='js_composer/assets/lib/vendor/node_modules/' \
+                --include='js_composer/assets/lib/vendor/node_modules/***' \
+                --exclude-from="$EXCLUDES_FILE" \
+                "${RELEASE_DIR}/wp-content/${dir}/" \
+                "${PROD_PATH%/}/wp-content/${dir}/"
+            fi
+          done
+
+          if [[ "$PURGE_LITESPEED" == "true" ]]; then
+            "${WP_ARR[@]}" --path="$PROD_PATH" litespeed-purge all --skip-themes || true
+          fi
+          "${WP_ARR[@]}" --path="$PROD_PATH" cache flush --skip-plugins --skip-themes || true
+
+          if [[ "$EXPECT_EXT_OBJECT_CACHE" == "true" ]]; then
+            "${WP_ARR[@]}" --path="$PROD_PATH" eval '
+              if ( ! wp_using_ext_object_cache() ) {
+                fwrite( STDERR, "ERROR: ext_object_cache is false\n" );
+                exit( 1 );
+              }
+              echo "ROLLBACK_OK release=" . getenv( "TARGET_NAME" ) . " EXT_OBJECT_CACHE=OK\n";
+            '
+          else
+            echo "ROLLBACK_OK release=${TARGET_NAME}"
+          fi
+          REMOTE
+
+      - name: Smoke check Production HTTP
+        shell: bash
+        env:
+          SITE_URL: ${{ inputs.site_url }}
+          SMOKE_ROUTES: ${{ inputs.smoke_routes }}
+          EXPECT_CF_RAY: ${{ inputs.expect_cf_ray }}
+        run: |
+          set -euo pipefail
+          HDR_FILE="$(mktemp)"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
+          read -r -a routes <<< "${SMOKE_ROUTES}"
+          for route in "${routes[@]}"; do
+            TARGET="${SITE_URL%/}${route}"
+            HTTP_CODE="$(curl -sS -L -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+              --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
+            echo "Smoke check ${TARGET}: HTTP ${HTTP_CODE}"
+            test "$HTTP_CODE" = "200"
+            if [[ "$route" != /wp-json* ]]; then
+              grep -qi '</html>' "$BODY_FILE"
+              if grep -Eqi '(Fatal error:|Parse error:|There has been a critical error|Wystąpił błąd krytyczny|Error establishing a database connection)' "$BODY_FILE"; then
+                echo "ERROR: Fatal/Critical/DB error detected on ${TARGET}" >&2
+                exit 1
+              fi
+            fi
+            if [[ "$EXPECT_CF_RAY" == "true" ]]; then
+              grep -qi '^cf-ray:' "$HDR_FILE"
+            fi
+          done
+          echo "OK: Rollback smoke checks passed"
+
+      - name: Cleanup SSH key
+        if: always()
+        shell: bash
+        run: rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"

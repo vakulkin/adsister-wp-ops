@@ -1,0 +1,683 @@
+name: Reusable Deploy Staging
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'GitHub Environment name for Staging'
+        type: string
+        required: false
+        default: 'staging'
+      remote_path:
+        description: 'Absolute path to Staging WordPress root on remote host'
+        type: string
+        required: true
+      prod_path_guard:
+        description: 'Optional Production docroot path to explicitly forbid'
+        type: string
+        required: false
+        default: ''
+      site_url:
+        description: 'Staging base URL (e.g. https://staging.example.com)'
+        type: string
+        required: true
+      wp_cli_cmd:
+        description: 'Remote WP-CLI command (e.g. wp, /usr/local/bin/wp, or alt-php wrapper)'
+        type: string
+        required: false
+        default: 'wp'
+      db_dump_mode:
+        description: 'Pre-deploy backup mode: mysqldump_cnf or wp_cli'
+        type: string
+        required: false
+        default: 'mysqldump_cnf'
+      db_cnf_path:
+        description: 'Remote MySQL option file path (chmod 600) for mysqldump_cnf'
+        type: string
+        required: false
+        default: '$HOME/.config/backup/staging.my.cnf'
+      db_name:
+        description: 'Optional explicit Staging DB name (auto-detected via WP-CLI if empty)'
+        type: string
+        required: false
+        default: ''
+      prod_db_guard:
+        description: 'Optional Production DB name to explicitly forbid'
+        type: string
+        required: false
+        default: ''
+      backup_dir:
+        description: 'Remote backup directory for pre-deploy Staging DB dumps'
+        type: string
+        required: false
+        default: '$HOME/backups/deploy-staging'
+      min_dump_bytes:
+        description: 'Minimum valid compressed DB dump size in bytes'
+        type: number
+        required: false
+        default: 1048576
+      backup_keep_count:
+        description: 'Number of pre-deploy DB dumps to retain'
+        type: number
+        required: false
+        default: 2
+      staging_auth_mode:
+        description: 'Expected unauthenticated access guard: basic_auth or cf_zero_trust'
+        type: string
+        required: false
+        default: 'basic_auth'
+      expect_cf_ray:
+        description: 'Require cf-ray header on HTTP smoke checks'
+        type: boolean
+        required: false
+        default: false
+      expect_env_guard:
+        description: 'Verify env-guard constant and WP_ENVIRONMENT_TYPE === staging after deploy'
+        type: boolean
+        required: false
+        default: true
+      env_guard_constant:
+        description: 'PHP constant defined by the environment guard MU-plugin'
+        type: string
+        required: false
+        default: 'ADSISTER_ENV_GUARD_LOADED'
+      prune_missing_active_plugins:
+        description: 'Prune active_plugins entries whose files no longer exist'
+        type: boolean
+        required: false
+        default: true
+      post_deploy_hook:
+        description: 'Optional repo-relative .php (run via wp --skip-plugins eval-file -) or .sh hook'
+        type: string
+        required: false
+        default: ''
+      run_db_updates:
+        description: 'Force wp core update-db and wp wc update even without version mismatch'
+        type: boolean
+        required: false
+        default: false
+      # CI passthrough inputs
+      php_version:
+        type: string
+        required: false
+        default: '8.3'
+      lint_paths:
+        type: string
+        required: false
+        default: 'wp-content/mu-plugins wp-content/themes scripts tests tools'
+      extra_forbidden_regex:
+        type: string
+        required: false
+        default: ''
+      run_gitleaks:
+        type: boolean
+        required: false
+        default: true
+      gitleaks_targets:
+        type: string
+        required: false
+        default: 'docs scripts .github tests tools wp-content/mu-plugins'
+      test_script:
+        type: string
+        required: false
+        default: 'scripts/ci-test.sh'
+    secrets:
+      DEPLOY_SSH_KEY:
+        required: true
+      DEPLOY_SSH_HOST:
+        required: true
+      DEPLOY_SSH_PORT:
+        required: false
+      DEPLOY_SSH_USER:
+        required: true
+      DEPLOY_SSH_KNOWN_HOSTS:
+        required: true
+      STAGING_BASIC_AUTH:
+        required: false
+      CF_ACCESS_CLIENT_ID:
+        required: false
+      CF_ACCESS_CLIENT_SECRET:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    with:
+      php_version: ${{ inputs.php_version }}
+      lint_paths: ${{ inputs.lint_paths }}
+      extra_forbidden_regex: ${{ inputs.extra_forbidden_regex }}
+      run_gitleaks: ${{ inputs.run_gitleaks }}
+      gitleaks_targets: ${{ inputs.gitleaks_targets }}
+      test_script: ${{ inputs.test_script }}
+
+  deploy:
+    name: Deploy to Staging
+    needs: [ci]
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.site_url }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Staging guards and setup SSH
+        shell: bash
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          PROD_PATH_GUARD: ${{ inputs.prod_path_guard }}
+          BACKUP_DIR: ${{ inputs.backup_dir }}
+          DB_CNF_PATH: ${{ inputs.db_cnf_path }}
+          SITE_URL: ${{ inputs.site_url }}
+          POST_DEPLOY_HOOK: ${{ inputs.post_deploy_hook }}
+          DB_NAME: ${{ inputs.db_name }}
+          PROD_DB_GUARD: ${{ inputs.prod_db_guard }}
+          DB_DUMP_MODE: ${{ inputs.db_dump_mode }}
+          STAGING_AUTH_MODE: ${{ inputs.staging_auth_mode }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+        run: |
+          set -euo pipefail
+          for var in DEPLOY_SSH_KEY DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KNOWN_HOSTS; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "ERROR: Missing required secret ${var}" >&2
+              exit 1
+            fi
+          done
+          validate_safe_path() {
+            local label="$1" val="$2"
+            if ! [[ "$val" =~ ^(\$HOME/|~/|/)[A-Za-z0-9_./-]+$ ]] || [[ "$val" == *..* ]]; then
+              echo "ERROR: Unsafe ${label} '${val}'" >&2
+              exit 1
+            fi
+          }
+          validate_safe_path "remote_path" "$REMOTE_PATH"
+          validate_safe_path "backup_dir" "$BACKUP_DIR"
+          validate_safe_path "db_cnf_path" "$DB_CNF_PATH"
+          if [[ -n "${PROD_PATH_GUARD:-}" ]]; then
+            validate_safe_path "prod_path_guard" "$PROD_PATH_GUARD"
+            if [[ "${REMOTE_PATH%/}" == "${PROD_PATH_GUARD%/}" ]]; then
+              echo "ERROR: remote_path matches prod_path_guard (${PROD_PATH_GUARD})" >&2
+              exit 1
+            fi
+          fi
+          if ! [[ "$SITE_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]*)?$ ]]; then
+            echo "ERROR: Invalid site_url '${SITE_URL}' (must use https://)" >&2
+            exit 1
+          fi
+          if [[ -n "${POST_DEPLOY_HOOK:-}" ]]; then
+            if ! [[ "$POST_DEPLOY_HOOK" =~ ^[A-Za-z0-9_./-]+\.(php|sh)$ ]] || [[ "$POST_DEPLOY_HOOK" == /* ]] || [[ "$POST_DEPLOY_HOOK" == *..* ]]; then
+              echo "ERROR: Unsafe post_deploy_hook '${POST_DEPLOY_HOOK}'" >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "${PROD_DB_GUARD:-}" && -n "${DB_NAME:-}" && "${DB_NAME}" == "${PROD_DB_GUARD}" ]]; then
+            echo "ERROR: db_name matches prod_db_guard (${PROD_DB_GUARD})" >&2
+            exit 1
+          fi
+          case "$DB_DUMP_MODE" in
+            mysqldump_cnf|wp_cli) ;;
+            *) echo "ERROR: Invalid db_dump_mode '${DB_DUMP_MODE}'" >&2; exit 1 ;;
+          esac
+          case "$STAGING_AUTH_MODE" in
+            basic_auth|cf_zero_trust) ;;
+            *) echo "ERROR: Invalid staging_auth_mode '${STAGING_AUTH_MODE}'" >&2; exit 1 ;;
+          esac
+          if ! [[ "$WP_CLI_CMD" =~ ^[a-zA-Z0-9_./\ =\$:-]+$ ]]; then
+            echo "ERROR: Unsafe characters in wp_cli_cmd" >&2
+            exit 1
+          fi
+          PORT="${DEPLOY_SSH_PORT:-22}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Invalid DEPLOY_SSH_PORT '${PORT}'" >&2
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          (umask 077 && printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key")
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+          echo "SSH_PORT=${PORT}" >> "$GITHUB_ENV"
+
+      - name: Pre-deploy Staging DB backup
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          PROD_PATH_GUARD: ${{ inputs.prod_path_guard }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          DB_DUMP_MODE: ${{ inputs.db_dump_mode }}
+          DB_CNF_PATH: ${{ inputs.db_cnf_path }}
+          DB_NAME: ${{ inputs.db_name }}
+          PROD_DB_GUARD: ${{ inputs.prod_db_guard }}
+          BACKUP_DIR: ${{ inputs.backup_dir }}
+          MIN_DUMP_BYTES: ${{ inputs.min_dump_bytes }}
+          BACKUP_KEEP_COUNT: ${{ inputs.backup_keep_count }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+            PROD_PATH_GUARD="$(printf '%q' "$PROD_PATH_GUARD")" \
+            WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
+            DB_DUMP_MODE="$(printf '%q' "$DB_DUMP_MODE")" \
+            DB_CNF_PATH="$(printf '%q' "$DB_CNF_PATH")" \
+            DB_NAME="$(printf '%q' "$DB_NAME")" \
+            PROD_DB_GUARD="$(printf '%q' "$PROD_DB_GUARD")" \
+            BACKUP_DIR="$(printf '%q' "$BACKUP_DIR")" \
+            MIN_DUMP_BYTES="$(printf '%q' "$MIN_DUMP_BYTES")" \
+            BACKUP_KEEP_COUNT="$(printf '%q' "$BACKUP_KEEP_COUNT")" \
+            SHORT_SHA="${COMMIT_SHA:0:8}" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"
+          umask 077
+
+          expand_home() {
+            case "$1" in
+              '$HOME'/*) printf '%s/%s' "$HOME" "${1#\$HOME/}" ;;
+              '~'/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+              '$HOME'|'~') printf '%s' "$HOME" ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+
+          R_PATH="$(expand_home "$REMOTE_PATH")"
+          if [[ -n "${PROD_PATH_GUARD:-}" ]]; then
+            G_PATH="$(expand_home "$PROD_PATH_GUARD")"
+            CANON_REMOTE="$(readlink -f "$R_PATH" 2>/dev/null || printf '%s' "$R_PATH")"
+            CANON_PROD="$(readlink -f "$G_PATH" 2>/dev/null || printf '%s' "$G_PATH")"
+            if [[ "${CANON_REMOTE%/}" == "${CANON_PROD%/}" ]]; then
+              echo "ERROR: Canonical remote_path matches prod_path_guard (${CANON_PROD})" >&2
+              exit 1
+            fi
+          fi
+
+          B_DIR="$(expand_home "$BACKUP_DIR")"
+          CNF_FILE="$(expand_home "$DB_CNF_PATH")"
+          WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"
+          read -r -a WP_ARR <<< "$WP_EXPANDED"
+
+          TARGET_DB="${DB_NAME}"
+          if [[ -z "$TARGET_DB" ]]; then
+            TARGET_DB="$("${WP_ARR[@]}" --path="$R_PATH" --skip-plugins --skip-themes eval 'echo DB_NAME;')"
+          fi
+          test -n "$TARGET_DB" || { echo "ERROR: Empty DB name" >&2; exit 1; }
+          if [[ -n "${PROD_DB_GUARD:-}" && "$TARGET_DB" == "$PROD_DB_GUARD" ]]; then
+            echo "ERROR: Resolved DB matches prod_db_guard ($PROD_DB_GUARD)" >&2
+            exit 1
+          fi
+
+          mkdir -p "$B_DIR"
+          chmod 700 "$B_DIR"
+          TS="$(date -u +%Y%m%d_%H%M%S)"
+          DUMP_FILE="${B_DIR}/staging_${TS}_${SHORT_SHA}.sql.gz"
+          TMP_FILE="${DUMP_FILE}.tmp"
+          trap 'rm -f "$TMP_FILE"' EXIT
+
+          if [[ "$DB_DUMP_MODE" == "mysqldump_cnf" ]]; then
+            test -f "$CNF_FILE" || { echo "ERROR: Missing DB cnf file: $CNF_FILE" >&2; exit 1; }
+            mysqldump --defaults-extra-file="$CNF_FILE" \
+              --single-transaction --quick --no-tablespaces \
+              --default-character-set=utf8mb4 --hex-blob \
+              --routines --triggers --max-allowed-packet=64M \
+              -- "$TARGET_DB" | gzip -c > "$TMP_FILE"
+          else
+            "${WP_ARR[@]}" --path="$R_PATH" db export - \
+              --single-transaction --quick --skip-plugins --skip-themes \
+              | gzip -c > "$TMP_FILE"
+          fi
+
+          gzip -t "$TMP_FILE"
+          gzip -dc "$TMP_FILE" | tail -n 20 | grep -Fq -- "-- Dump completed"
+          SIZE="$(stat -c '%s' "$TMP_FILE")"
+          if (( SIZE < MIN_DUMP_BYTES )); then
+            echo "ERROR: Staging backup too small (${SIZE} < ${MIN_DUMP_BYTES})" >&2
+            exit 1
+          fi
+          chmod 600 "$TMP_FILE"
+          mv "$TMP_FILE" "$DUMP_FILE"
+          TAIL_START=$((BACKUP_KEEP_COUNT + 1))
+          ls -1t "${B_DIR}"/staging_*.sql.gz 2>/dev/null | tail -n "+${TAIL_START}" | xargs -r rm -f
+          echo "OK: Staging backup verified: ${DUMP_FILE} (${SIZE} bytes)"
+          REMOTE
+
+      - name: Rsync wp-content directories to Staging
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+        run: |
+          set -euo pipefail
+          EXCLUDES_FILE="${RUNNER_TEMP}/rsync-excludes-combined.txt"
+          cat > "$EXCLUDES_FILE" <<'EOF'
+          /wp-admin/
+          /wp-includes/
+          /xmlrpc.php
+          /readme.html
+          /license.txt
+          _audit/
+          /uploads/
+          /wp-content/uploads/
+          /cache/
+          /wp-content/cache/
+          /litespeed/
+          /wp-content/litespeed/
+          /wflogs/
+          /wp-content/wflogs/
+          /upgrade/
+          /wp-content/upgrade/
+          /upgrade-temp-backup/
+          /wp-content/upgrade-temp-backup/
+          /ai1wm-backups/
+          /wp-content/ai1wm-backups/
+          /pwaforwp-private/
+          /wp-content/pwaforwp-private/
+          dummy-data/
+          wp-config.php
+          wp-config-local.php
+          wp-config-sample.php
+          .htaccess
+          .htpasswd
+          object-cache.php
+          advanced-cache.php
+          .litespeed_conf.php
+          sgo-config.php
+          .env
+          .env.*
+          .my.cnf
+          *.my.cnf
+          *.pem
+          *.key
+          *.p12
+          id_rsa*
+          id_ed25519*
+          *.zip
+          *.tar
+          *.tar.gz
+          *.tgz
+          *.sql.gz
+          *.bak
+          *.orig
+          *.swp
+          *.swo
+          *.po~
+          *~
+          *.log
+          debug.log
+          bad_query.log
+          error_log
+          php_errorlog
+          mail-trap.log
+          .git/
+          .git
+          .DS_Store
+          ._*
+          Thumbs.db
+          .vscode/
+          .idea/
+          EOF
+          if [[ -f scripts/rsync-excludes.txt ]]; then
+            cat scripts/rsync-excludes.txt >> "$EXCLUDES_FILE"
+          fi
+
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15"
+          for dir in plugins themes mu-plugins languages; do
+            if [[ -d "wp-content/${dir}" ]]; then
+              echo "==> Syncing wp-content/${dir}/ -> staging..."
+              rsync -rltzs --delete-delay --no-perms --no-owner --no-group --omit-dir-times \
+                --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
+                --include='litespeed-cache/src/data_structure/*.sql' \
+                --include='wordfence/' \
+                --include='wordfence/lib/' \
+                --include='wordfence/lib/noc1.key' \
+                --include='wordfence/vendor/' \
+                --include='wordfence/vendor/wordfence/' \
+                --include='wordfence/vendor/wordfence/wf-waf/' \
+                --include='wordfence/vendor/wordfence/wf-waf/src/' \
+                --include='wordfence/vendor/wordfence/wf-waf/src/rules.key' \
+                --include='wordfence/vendor/wordfence/wf-waf/src/falsepositive.key' \
+                --include='wordfence/vendor/wordfence/wf-waf/src/cacert.pem' \
+                --include='js_composer/assets/lib/vendor/node_modules/' \
+                --include='js_composer/assets/lib/vendor/node_modules/***' \
+                --exclude-from="$EXCLUDES_FILE" \
+                -e "$SSH_CMD" \
+                "wp-content/${dir}/" \
+                "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}:${REMOTE_PATH%/}/wp-content/${dir}/"
+            fi
+          done
+
+      - name: Run optional post-deploy hook
+        if: ${{ inputs.post_deploy_hook != '' }}
+        shell: bash
+        env:
+          HOOK_PATH: ${{ inputs.post_deploy_hook }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$HOOK_PATH" ]]; then
+            echo "ERROR: post_deploy_hook not found: $HOOK_PATH" >&2
+            exit 1
+          fi
+          if [[ "$HOOK_PATH" == *.php ]]; then
+            REMOTE_EXEC='set -euo pipefail; export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"; case "$REMOTE_PATH" in "\$HOME"/*) R_PATH="$HOME/${REMOTE_PATH#\$HOME/}";; "~"/*) R_PATH="$HOME/${REMOTE_PATH#\~/}";; "\$HOME"|"~") R_PATH="$HOME";; *) R_PATH="$REMOTE_PATH";; esac; WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"; read -r -a WP_ARR <<< "$WP_EXPANDED"; exec "${WP_ARR[@]}" --path="$R_PATH" --skip-plugins eval-file -'
+            ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
+              -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+              -o BatchMode=yes -o ConnectTimeout=15 \
+              "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+              "REMOTE_PATH=$(printf '%q' "$REMOTE_PATH") WP_CLI_CMD=$(printf '%q' "$WP_CLI_CMD") bash -c $(printf '%q' "$REMOTE_EXEC")" \
+              < "$HOOK_PATH"
+          else
+            bash "$HOOK_PATH"
+          fi
+
+      - name: Post-deploy DB updates, cache flush & env-guard check
+        shell: bash
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          RUN_DB_UPDATES: ${{ inputs.run_db_updates }}
+          PRUNE_PLUGINS: ${{ inputs.prune_missing_active_plugins }}
+          EXPECT_ENV_GUARD: ${{ inputs.expect_env_guard }}
+          ENV_GUARD_CONSTANT: ${{ inputs.env_guard_constant }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+            WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
+            RUN_DB_UPDATES="$(printf '%q' "$RUN_DB_UPDATES")" \
+            PRUNE_PLUGINS="$(printf '%q' "$PRUNE_PLUGINS")" \
+            EXPECT_ENV_GUARD="$(printf '%q' "$EXPECT_ENV_GUARD")" \
+            ENV_GUARD_CONSTANT="$(printf '%q' "$ENV_GUARD_CONSTANT")" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"
+          export LC_ALL=C.UTF-8
+          expand_home() {
+            case "$1" in
+              '$HOME'/*) printf '%s/%s' "$HOME" "${1#\$HOME/}" ;;
+              '~'/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+              '$HOME'|'~') printf '%s' "$HOME" ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          R_PATH="$(expand_home "$REMOTE_PATH")"
+          WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"
+          read -r -a WP_ARR <<< "$WP_EXPANDED"
+
+          if [[ "$PRUNE_PLUGINS" == "true" ]]; then
+            "${WP_ARR[@]}" --path="$R_PATH" --skip-plugins --skip-themes eval '
+              $active = get_option( "active_plugins", array() );
+              if ( is_array( $active ) ) {
+                $clean = array_values( array_filter( $active, static function ( $rel ) {
+                  return is_string( $rel ) && file_exists( WP_PLUGIN_DIR . "/" . $rel );
+                } ) );
+                if ( count( $clean ) !== count( $active ) ) {
+                  update_option( "active_plugins", $clean );
+                  echo "OK: Pruned " . ( count( $active ) - count( $clean ) ) . " missing plugin(s)\n";
+                }
+              }
+            '
+          fi
+
+          WP_DB_MISMATCH="$("${WP_ARR[@]}" --path="$R_PATH" --skip-plugins --skip-themes eval '
+            global $wp_db_version;
+            echo ( (int) get_option( "db_version", 0 ) !== (int) $wp_db_version ) ? "1" : "0";
+          ')"
+          if [[ "$RUN_DB_UPDATES" == "true" || "$WP_DB_MISMATCH" == "1" ]]; then
+            "${WP_ARR[@]}" --path="$R_PATH" core update-db --skip-plugins --skip-themes
+          else
+            echo "SKIP: wp core update-db (no mismatch)"
+          fi
+
+          WC_DB_CHECK="$("${WP_ARR[@]}" --path="$R_PATH" --skip-themes eval '
+            $needs = false;
+            if ( class_exists( "WC_Install" ) && method_exists( "WC_Install", "needs_db_update" ) ) {
+              $needs = WC_Install::needs_db_update();
+            } else {
+              $wcVer = defined( "WC_VERSION" ) ? (string) WC_VERSION : "";
+              $dbVer = (string) get_option( "woocommerce_db_version", "" );
+              $needs = ( $wcVer !== "" && $dbVer !== "" && version_compare( $dbVer, $wcVer, "<" ) );
+            }
+            if ( $needs ) {
+              echo "\nWC_NEEDS_UPDATE=1\n";
+            } else {
+              echo "\nWC_NEEDS_UPDATE=0\n";
+            }
+          ' || true)"
+          if [[ "$RUN_DB_UPDATES" == "true" ]] || printf '%s\n' "$WC_DB_CHECK" | grep -Fxq 'WC_NEEDS_UPDATE=1'; then
+            "${WP_ARR[@]}" --path="$R_PATH" wc update --skip-themes
+          else
+            echo "SKIP: wp wc update (no mismatch)"
+          fi
+
+          "${WP_ARR[@]}" --path="$R_PATH" cache flush --skip-plugins --skip-themes || true
+
+          if [[ "$EXPECT_ENV_GUARD" == "true" ]]; then
+            ENV_GUARD_CONSTANT="$ENV_GUARD_CONSTANT" "${WP_ARR[@]}" --path="$R_PATH" eval '
+              $const = getenv( "ENV_GUARD_CONSTANT" );
+              if ( wp_get_environment_type() !== "staging" ) {
+                fwrite( STDERR, "ERROR: expected staging env, got " . wp_get_environment_type() . "\n" );
+                exit( 1 );
+              }
+              if ( $const && ! defined( $const ) ) {
+                fwrite( STDERR, "ERROR: missing env-guard constant " . $const . "\n" );
+                exit( 1 );
+              }
+              if ( $const === "ADSISTER_ENV_GUARD_LOADED" && ! defined( "ADSISTER_ENV_GUARD_ACTIVE" ) ) {
+                fwrite( STDERR, "ERROR: ADSISTER_ENV_GUARD_ACTIVE is not defined on staging\n" );
+                exit( 1 );
+              }
+              echo "RUNTIME_OK env=staging guard=" . $const . "\n";
+            '
+          fi
+          REMOTE
+
+      - name: Smoke check Staging HTTP & access protection
+        shell: bash
+        env:
+          SITE_URL: ${{ inputs.site_url }}
+          STAGING_AUTH_MODE: ${{ inputs.staging_auth_mode }}
+          EXPECT_CF_RAY: ${{ inputs.expect_cf_ray }}
+          STAGING_BASIC_AUTH: ${{ secrets.STAGING_BASIC_AUTH }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          UNAUTH_HDR="$(mktemp)"
+          AUTH_HDR="$(mktemp)"
+          AUTH_BODY="$(mktemp)"
+          trap 'rm -f "$UNAUTH_HDR" "$AUTH_HDR" "$AUTH_BODY"' EXIT
+          TARGET="${SITE_URL%/}/"
+          curl_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+          UNAUTH_CODE="$(curl -sS -o /dev/null -D "$UNAUTH_HDR" -w '%{http_code}' --max-time 20 \
+            --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
+          echo "Unauthenticated HTTP status: ${UNAUTH_CODE}"
+
+          check_auth_body() {
+            grep -qiE '^x-robots-tag:.*noindex' "$AUTH_HDR"
+            grep -qi '</html>' "$AUTH_BODY"
+            if grep -Eqi '(Fatal error:|Parse error:|There has been a critical error|Wystąpił błąd krytyczny|Error establishing a database connection)' "$AUTH_BODY"; then
+              echo "ERROR: Fatal/Critical/DB error detected on ${TARGET}" >&2
+              exit 1
+            fi
+            if [[ "$EXPECT_CF_RAY" == "true" ]]; then
+              grep -qi '^cf-ray:' "$AUTH_HDR"
+            fi
+          }
+
+          if [[ "$STAGING_AUTH_MODE" == "basic_auth" ]]; then
+            if [[ "$UNAUTH_CODE" != "401" ]]; then
+              echo "ERROR: Expected HTTP 401 Basic Auth on ${TARGET}, got ${UNAUTH_CODE}" >&2
+              exit 1
+            fi
+            grep -qiE '^x-robots-tag:.*noindex' "$UNAUTH_HDR"
+            if [[ -n "${STAGING_BASIC_AUTH:-}" ]]; then
+              AUTH_CODE="$(printf 'user = "%s"\n' "$(curl_esc "$STAGING_BASIC_AUTH")" \
+                | curl -sS -o "$AUTH_BODY" -D "$AUTH_HDR" -w '%{http_code}' --max-time 25 \
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+              echo "Authenticated HTTP status: ${AUTH_CODE}"
+              test "$AUTH_CODE" = "200"
+              check_auth_body
+            fi
+          else
+            if [[ "$UNAUTH_CODE" == "200" ]]; then
+              echo "ERROR: Staging returned HTTP 200 without Zero Trust protection" >&2
+              exit 1
+            fi
+            if [[ "$UNAUTH_CODE" == "302" ]]; then
+              grep -qiE '^location:.*cloudflareaccess' "$UNAUTH_HDR"
+            elif [[ "$UNAUTH_CODE" != "401" && "$UNAUTH_CODE" != "403" ]]; then
+              echo "ERROR: Unexpected Zero Trust HTTP status ${UNAUTH_CODE}" >&2
+              exit 1
+            fi
+            if [[ -n "${CF_ACCESS_CLIENT_ID:-}" && -n "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
+              AUTH_CODE="$(printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' \
+                  "$(curl_esc "$CF_ACCESS_CLIENT_ID")" "$(curl_esc "$CF_ACCESS_CLIENT_SECRET")" \
+                | curl -sS -o "$AUTH_BODY" -D "$AUTH_HDR" -w '%{http_code}' --max-time 25 \
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+              echo "Authenticated Zero Trust HTTP status: ${AUTH_CODE}"
+              test "$AUTH_CODE" = "200"
+              check_auth_body
+            fi
+          fi
+          echo "OK: Staging smoke check passed"
+
+      - name: Cleanup SSH key
+        if: always()
+        shell: bash
+        run: rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"

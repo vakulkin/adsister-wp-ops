@@ -1,0 +1,81 @@
+# Canonical B-Strict WordPress/WooCommerce rsync exclusions.
+# Compatible with per-directory wp-content/{plugins,themes,mu-plugins,languages}/ sync
+# and repo-root sync.
+#
+# NOTE: Bare *.sql is intentionally omitted so plugin SQL schema files
+# (such as litespeed-cache/src/data_structure/*.sql) synchronize cleanly.
+
+# WordPress core and audit directories at transfer root
+/wp-admin/
+/wp-includes/
+/xmlrpc.php
+/readme.html
+/license.txt
+_audit/
+
+# Runtime, cache, media, backup, and demo directories
+/uploads/
+/wp-content/uploads/
+/cache/
+/wp-content/cache/
+/litespeed/
+/wp-content/litespeed/
+/wflogs/
+/wp-content/wflogs/
+/upgrade/
+/wp-content/upgrade/
+/upgrade-temp-backup/
+/wp-content/upgrade-temp-backup/
+/ai1wm-backups/
+/wp-content/ai1wm-backups/
+/pwaforwp-private/
+/wp-content/pwaforwp-private/
+dummy-data/
+
+# Environment configs, WordPress drop-ins, and credentials
+wp-config.php
+wp-config-local.php
+wp-config-sample.php
+.htaccess
+.htpasswd
+object-cache.php
+advanced-cache.php
+.litespeed_conf.php
+sgo-config.php
+.env
+.env.*
+.my.cnf
+*.my.cnf
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+
+# Archives, database dumps, and editor backups
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.sql.gz
+*.bak
+*.orig
+*.swp
+*.swo
+*.po~
+*~
+
+# Logs, VCS metadata, OS files, and IDE folders
+*.log
+debug.log
+bad_query.log
+error_log
+php_errorlog
+mail-trap.log
+.git/
+.git
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/

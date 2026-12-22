@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validates YAML syntax, reusable workflow contracts, base rsync excludes sync,
+# tag pinning, cross-org explicit secrets, and public anonymization rules.
+# Bash 3.2+ compatible.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+parse_yaml_file() {
+	local file="$1"
+	if command -v ruby >/dev/null 2>&1; then
+		ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$file"
+	elif python3 -c 'import yaml' >/dev/null 2>&1; then
+		python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding="utf-8"))' "$file"
+	else
+		echo "ERR: Neither ruby nor PyYAML is available to parse YAML" >&2
+		exit 1
+	fi
+}
+
+FAIL=0
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1" >&2; FAIL=1; }
+
+# 1. YAML syntax check on all workflow and template workflow files
+YAML_COUNT=0
+for f in "${REPO_ROOT}"/.github/workflows/*.yml "${REPO_ROOT}"/templates/workflows/*.yml; do
+	if parse_yaml_file "$f"; then
+		YAML_COUNT=$((YAML_COUNT + 1))
+	else
+		fail "Invalid YAML: ${f}"
+	fi
+done
+pass "YAML syntax valid (${YAML_COUNT} workflow files)"
+
+# 2. All 5 reusable workflows must define workflow_call and zero secrets: inherit
+for wf in ci.yml deploy-staging.yml deploy-prod.yml rollback-prod.yml wp-core-update.yml; do
+	path="${REPO_ROOT}/.github/workflows/${wf}"
+	if grep -qE '^  workflow_call:' "$path"; then
+		pass "${wf} exposes on.workflow_call"
+	else
+		fail "${wf} missing on.workflow_call"
+	fi
+done
+
+if grep -rnE 'secrets:[[:space:]]*inherit' "${REPO_ROOT}/.github/workflows" "${REPO_ROOT}/templates/workflows" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#'; then
+	fail "Found forbidden 'secrets: inherit' (breaks cross-org reusable workflows)"
+else
+	pass "Zero 'secrets: inherit' occurrences"
+fi
+
+# 3. Safety guards in deploy/rollback/core-update workflows
+grep -q 'DEPLOY-PROD' "${REPO_ROOT}/.github/workflows/deploy-prod.yml" \
+	&& pass "deploy-prod.yml requires DEPLOY-PROD" || fail "deploy-prod.yml missing DEPLOY-PROD"
+grep -q 'workflow_dispatch' "${REPO_ROOT}/.github/workflows/deploy-prod.yml" \
+	&& pass "deploy-prod.yml enforces workflow_dispatch" || fail "deploy-prod.yml missing workflow_dispatch"
+grep -q 'Ensure maintenance mode deactivated' "${REPO_ROOT}/.github/workflows/deploy-prod.yml" \
+	&& pass "deploy-prod.yml includes guaranteed maintenance deactivation" || fail "deploy-prod.yml missing maintenance cleanup"
+grep -q 'Cleanup SSH key' "${REPO_ROOT}/.github/workflows/deploy-prod.yml" \
+	&& pass "deploy-prod.yml cleans up SSH key" || fail "deploy-prod.yml missing SSH cleanup"
+
+grep -q 'ROLLBACK-PROD' "${REPO_ROOT}/.github/workflows/rollback-prod.yml" \
+	&& pass "rollback-prod.yml requires ROLLBACK-PROD" || fail "rollback-prod.yml missing ROLLBACK-PROD"
+grep -q '\[0-9\]{8}_\[0-9\]{6}_\[0-9a-fA-F\]{7,40}' "${REPO_ROOT}/.github/workflows/rollback-prod.yml" \
+	&& pass "rollback-prod.yml validates release identifier regex" || fail "rollback-prod.yml missing release regex"
+
+grep -q 'UPDATE-PROD' "${REPO_ROOT}/.github/workflows/wp-core-update.yml" \
+	&& pass "wp-core-update.yml requires UPDATE-PROD" || fail "wp-core-update.yml missing UPDATE-PROD"
+
+# 4. Template caller workflows must pin @v1 (never @main or @master)
+for f in "${REPO_ROOT}"/templates/workflows/*.yml; do
+	if grep -qE 'uses:.*@(main|master)' "$f"; then
+		fail "Template pins floating branch: ${f}"
+	fi
+	if ! grep -qE 'uses:.*@v1' "$f"; then
+		fail "Template missing @v1 pin: ${f}"
+	fi
+done
+pass "All template caller workflows pin @v1"
+
+# 4b. Template caller with:/secrets: keys must exist in target reusable workflow_call
+if command -v ruby >/dev/null 2>&1; then
+	for wf in ci.yml deploy-staging.yml deploy-prod.yml rollback-prod.yml wp-core-update.yml; do
+		if ruby -ryaml -e '
+			target = YAML.load_file(ARGV[0])
+			caller = YAML.load_file(ARGV[1])
+			wc = (target["on"] || target[true] || {})["workflow_call"] || {}
+			allowed_inputs = (wc["inputs"] || {}).keys
+			allowed_secrets = (wc["secrets"] || {}).keys
+			caller_job = (caller["jobs"] || {}).values.first || {}
+			bad_in = ((caller_job["with"] || {}).keys) - allowed_inputs
+			bad_sec = ((caller_job["secrets"] || {}).keys) - allowed_secrets
+			unless bad_in.empty? && bad_sec.empty?
+				warn "Contract mismatch in #{ARGV[1]}: unknown with=#{bad_in} secrets=#{bad_sec}"
+				exit 1
+			end
+		' "${REPO_ROOT}/.github/workflows/${wf}" "${REPO_ROOT}/templates/workflows/${wf}"; then
+			pass "Template ${wf} matches reusable workflow_call contract"
+		else
+			fail "Template ${wf} violates reusable workflow_call contract"
+		fi
+	done
+fi
+
+# 5. Embedded rsync excludes in deploy workflows must match config/rsync-excludes-base.txt
+BASE_EXCLUDES="$(grep -vE '^[[:space:]]*(#|$)' "${REPO_ROOT}/config/rsync-excludes-base.txt" | sort)"
+for wf in deploy-staging.yml deploy-prod.yml; do
+	path="${REPO_ROOT}/.github/workflows/${wf}"
+	EXTRACTED="$(awk '
+		/cat > "\$EXCLUDES_FILE" <<'\''EOF'\''/ { in_block=1; next }
+		in_block && /^[[:space:]]*EOF[[:space:]]*$/ { in_block=0; next }
+		in_block { gsub(/^[[:space:]]+/, ""); if ($0 != "") print }
+	' "$path" | sort)"
+	if [[ "$BASE_EXCLUDES" == "$EXTRACTED" ]]; then
+		pass "${wf} embedded excludes match config/rsync-excludes-base.txt"
+	else
+		fail "${wf} embedded excludes drifted from config/rsync-excludes-base.txt"
+		diff -u <(printf '%s\n' "$BASE_EXCLUDES") <(printf '%s\n' "$EXTRACTED") >&2 || true
+	fi
+done
+
+# 6. Public anonymization checks (no private keys, no non-TEST-NET literal IPv4s)
+if grep -rnE 'BEGIN (OPENSSH|RSA|EC|DSA) PRIVATE KEY' "${REPO_ROOT}" --exclude-dir=.git --exclude='test-workflows.sh'; then
+	fail "Private key header detected in repository"
+else
+	pass "No private key headers detected"
+fi
+
+# Allow only RFC 5737 TEST-NET-1/2/3 (192.0.2.x, 198.51.100.x, 203.0.113.x) and 127.0.0.1 / 0.0.0.0
+scan_bad_ips() {
+	grep -rnEo '(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9.]|$)' "${REPO_ROOT}" \
+		--exclude-dir=.git \
+		--exclude='test-workflows.sh' \
+		| while IFS= read -r hit; do
+			ip="$(printf '%s' "$hit" | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
+			ok=1
+			old_ifs="$IFS"
+			IFS='.'
+			set -- $ip
+			IFS="$old_ifs"
+			for oct in "$@"; do
+				if [[ "$oct" -gt 255 ]]; then ok=0; fi
+			done
+			[[ "$ok" -eq 1 ]] || continue
+			case "$ip" in
+				127.0.0.1|0.0.0.0|192.0.2.*|198.51.100.*|203.0.113.*) ;;
+				*) printf '%s\n' "$hit" ;;
+			esac
+		done || true
+}
+BAD_IPS="$(scan_bad_ips)"
+if [[ -n "$BAD_IPS" ]]; then
+	fail "Potential real IPv4 address detected:"
+	printf '%s\n' "$BAD_IPS" >&2
+else
+	pass "No non-TEST-NET IPv4 addresses detected"
+fi
+
+if [[ "$FAIL" -ne 0 ]]; then
+	exit 1
+fi

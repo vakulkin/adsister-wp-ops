@@ -1,0 +1,21 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+._*
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Secrets & local configs
+.env
+.env.*
+*.my.cnf
+*.pem
+*.key
+*.p12
+
+# Logs & temp
+*.log
+tmp/

@@ -1,0 +1,40 @@
+name: Deploy Staging
+
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+    inputs:
+      run_db_updates:
+        description: 'Force wp core update-db and wp wc update'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-staging:
+    uses: adsistercom/adsister-wp-ops/.github/workflows/deploy-staging.yml@v1
+    with:
+      remote_path: '/home/deployuser/staging.example.com/public_html'
+      prod_path_guard: '/home/deployuser/example.com/public_html'
+      site_url: 'https://staging.example.com'
+      wp_cli_cmd: 'wp'
+      db_dump_mode: 'mysqldump_cnf'
+      db_cnf_path: '$HOME/.config/backup/staging.my.cnf'
+      staging_auth_mode: 'basic_auth'
+      expect_cf_ray: false
+      run_db_updates: ${{ inputs.run_db_updates || false }}
+      test_script: 'scripts/ci-test.sh'
+    # Explicit mapping required for cross-organization reusable workflows (secrets: inherit is disallowed cross-org).
+    secrets:
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+      DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+      DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+      DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+      STAGING_BASIC_AUTH: ${{ secrets.STAGING_BASIC_AUTH }}
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}

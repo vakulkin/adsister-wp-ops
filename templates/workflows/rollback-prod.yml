@@ -1,0 +1,38 @@
+name: Rollback Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type ROLLBACK-PROD to confirm Production code rollback'
+        type: string
+        required: true
+      release:
+        description: "Release snapshot name under releases_root or 'latest'"
+        type: string
+        required: false
+        default: 'latest'
+
+permissions:
+  contents: read
+
+jobs:
+  rollback-prod:
+    uses: adsistercom/adsister-wp-ops/.github/workflows/rollback-prod.yml@v1
+    with:
+      confirm: ${{ inputs.confirm }}
+      release: ${{ inputs.release || 'latest' }}
+      remote_path: '/home/deployuser/example.com/public_html'
+      site_url: 'https://example.com'
+      wp_cli_cmd: 'wp'
+      smoke_routes: '/ /cart/'
+      expect_cf_ray: false
+      expect_ext_object_cache: false
+      purge_litespeed: true
+    # Explicit mapping required for cross-organization reusable workflows (secrets: inherit is disallowed cross-org).
+    secrets:
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+      DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+      DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+      DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Git pre-push hook: blocks direct pushes to refs/heads/main.
+# Install with: git config core.hooksPath scripts/git-hooks
+# Emergency override: ALLOW_MAIN_PUSH=1 git push origin main
+
+if [[ "${ALLOW_MAIN_PUSH:-0}" == "1" ]]; then
+	exit 0
+fi
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+	if [[ "$remote_ref" == "refs/heads/main" ]]; then
+		echo "ERROR: Direct push to 'main' is blocked by scripts/git-hooks/pre-push." >&2
+		echo "Push to 'staging' and open a Pull Request into 'main'." >&2
+		echo "Emergency override: ALLOW_MAIN_PUSH=1 git push ..." >&2
+		exit 1
+	fi
+done
