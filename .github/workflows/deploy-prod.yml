@@ -414,17 +414,23 @@ jobs:
               'js_composer/assets/lib/vendor/node_modules/***' >> "$INCLUDES_FILE"
           fi
           if [[ -f scripts/rsync-includes.txt ]]; then
-            tr -d '\r' < scripts/rsync-includes.txt >> "$INCLUDES_FILE"
-            printf '\n' >> "$INCLUDES_FILE"
+            {
+              tr -d '\r' < scripts/rsync-includes.txt
+              printf '\n'
+            } >> "$INCLUDES_FILE"
           fi
           if [[ -f scripts/rsync-excludes.txt ]]; then
-            printf '\n' >> "$EXCLUDES_FILE"
-            tr -d '\r' < scripts/rsync-excludes.txt >> "$EXCLUDES_FILE"
-            printf '\n' >> "$EXCLUDES_FILE"
+            {
+              printf '\n'
+              tr -d '\r' < scripts/rsync-excludes.txt
+              printf '\n'
+            } >> "$EXCLUDES_FILE"
           fi
-          echo "SSH_PORT=${PORT}" >> "$GITHUB_ENV"
-          echo "EXCLUDES_FILE=${EXCLUDES_FILE}" >> "$GITHUB_ENV"
-          echo "INCLUDES_FILE=${INCLUDES_FILE}" >> "$GITHUB_ENV"
+          {
+            echo "SSH_PORT=${PORT}"
+            echo "EXCLUDES_FILE=${EXCLUDES_FILE}"
+            echo "INCLUDES_FILE=${INCLUDES_FILE}"
+          } >> "$GITHUB_ENV"
 
       - name: Stage code to off-docroot cache (two_phase_hardlink)
         if: ${{ inputs.deploy_strategy == 'two_phase_hardlink' }}
@@ -781,6 +787,7 @@ jobs:
             exit 1
           fi
           if [[ "$HOOK_PATH" == *.php ]]; then
+            # shellcheck disable=SC2016
             REMOTE_EXEC='set -euo pipefail; export PATH="$HOME/bin:$HOME:$HOME/.local/bin:$PATH"; case "$REMOTE_PATH" in "\$HOME"/*) R_PATH="$HOME/${REMOTE_PATH#\$HOME/}";; "~"/*) R_PATH="$HOME/${REMOTE_PATH#\~/}";; "\$HOME"|"~") R_PATH="$HOME";; *) R_PATH="$REMOTE_PATH";; esac; WP_EXPANDED="${WP_CLI_CMD//\$HOME/$HOME}"; read -r -a WP_ARR <<< "$WP_EXPANDED"; exec "${WP_ARR[@]}" --path="$R_PATH" --skip-plugins eval-file -'
             ssh -i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" \
               -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \

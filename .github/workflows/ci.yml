@@ -249,6 +249,7 @@ jobs:
             echo "SKIP: No matching lint_paths exist in repository."
             exit 0
           fi
+          # shellcheck disable=SC2016
           find "${existing[@]}" \( -name vendor -o -name node_modules \) -prune -o -type f -name '*.php' -print0 \
             | xargs -0 -r -n1 -P4 sh -c 'out=$(php -l "$1" 2>&1) || { echo "$out" >&2; exit 1; }' _
           echo "OK: Parallel PHP lint passed"
