@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   rollback-prod:
-    uses: adsistercom/adsister-wp-ops/.github/workflows/rollback-prod.yml@v1
+    uses: vakulkin/adsister-wp-ops/.github/workflows/rollback-prod.yml@v1
     with:
       confirm: ${{ inputs.confirm }}
       release: ${{ inputs.release || 'latest' }}

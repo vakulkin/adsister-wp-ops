@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   deploy-prod:
-    uses: adsistercom/adsister-wp-ops/.github/workflows/deploy-prod.yml@v1
+    uses: vakulkin/adsister-wp-ops/.github/workflows/deploy-prod.yml@v1
     with:
       confirm: ${{ inputs.confirm }}
       php_version: '8.3'

@@ -15,7 +15,7 @@ STAGING_PATH=""
 PROFILE="cpanel"
 PHP_VERSION="8.3"
 STAGING_AUTH_MODE_OVERRIDE=""
-OPS_REPO="adsistercom/adsister-wp-ops"
+OPS_REPO="vakulkin/adsister-wp-ops"
 OPS_REF="v1"
 OUTPUT_DIR=""
 WITH_ENV_GUARD=0
@@ -33,7 +33,7 @@ Usage: bootstrap-site.sh [options]
   --profile <name>            hostinger | cpanel | dhosting (default: cpanel)
   --php-version <ver>         PHP version for CI lint/tests (default: 8.3)
   --staging-auth-mode <mode>  Override staging guard: basic_auth | cf_zero_trust
-  --ops-repo <owner/repo>     Central workflows repo (default: adsistercom/adsister-wp-ops)
+  --ops-repo <owner/repo>     Central workflows repo (default: vakulkin/adsister-wp-ops)
   --ops-ref <tag>             Pinned tag/ref for reusable workflows (default: v1)
   --output-dir <dir>          Required target site repository root directory
   --with-env-guard            Also copy mu-plugins/00-adsister-env-guard.php

@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   ci:
-    uses: adsistercom/adsister-wp-ops/.github/workflows/ci.yml@v1
+    uses: vakulkin/adsister-wp-ops/.github/workflows/ci.yml@v1
     with:
       php_version: '8.3'
       lint_paths: 'wp-content/mu-plugins wp-content/themes scripts tests tools'

@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   deploy-staging:
-    uses: adsistercom/adsister-wp-ops/.github/workflows/deploy-staging.yml@v1
+    uses: vakulkin/adsister-wp-ops/.github/workflows/deploy-staging.yml@v1
     with:
       php_version: '8.3'
       lint_paths: 'wp-content/themes wp-content/mu-plugins'

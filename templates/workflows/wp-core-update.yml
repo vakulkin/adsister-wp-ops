@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   wp-core-update:
-    uses: adsistercom/adsister-wp-ops/.github/workflows/wp-core-update.yml@v1
+    uses: vakulkin/adsister-wp-ops/.github/workflows/wp-core-update.yml@v1
     with:
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version || '' }}
