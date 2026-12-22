@@ -38,4 +38,5 @@ Rules:
 - Never bundle multiple clients' API tokens into a single MCP plugin.
 - Keep read-only defaults wherever the provider supports it.
 - Toggle client-specific MCP plugins manually only while working on that storefront to avoid cross-client calls and tool-context bloat.
-- Enforce programmatic 3-tier MCP & CLI access control locally (`allow` / `force_ask` / `deny`) via a global fail-closed `PreToolUse` hook and macOS `chflags uchg` — see [MCP-READONLY-GUARD.md](MCP-READONLY-GUARD.md).
+- Declare each storefront's required MCP plugins in its own `AGENTS.md` (e.g. `MCP: <site-slug>-hostinger, <site-slug>-local-db`) so local Pre-Flight checks verify toggles automatically.
+- Enforce programmatic 3-tier MCP & CLI access control locally (`allow` / `force_ask` / `deny`) via a standalone global fail-closed `PreToolUse` hook (`~/.gemini/config/hooks.json`, locked with `chflags uchg`), managed outside this CI/CD repository.

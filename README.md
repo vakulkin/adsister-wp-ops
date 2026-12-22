@@ -35,7 +35,7 @@ Supported `--profile` values: `hostinger`, `cpanel`, `dhosting`.
 | `templates/workflows/` | Reference thin caller wrappers pinned to `@v1` |
 | `templates/scripts/` | `ci-test.sh`, `rsync-excludes.txt`, `rsync-includes.txt`, `git-hooks/pre-push` |
 | `templates/examples/` | Anonymized Hostinger, cPanel, and dhosting profiles |
-| `docs/` | `ARCHITECTURE.md`, `SECRETS-CONTRACT.md`, `ONBOARDING.md`, `MIGRATION-RUNBOOK.md`, `PLATFORM-EVOLUTION.md`, `MCP-READONLY-GUARD.md` |
+| `docs/` | `ARCHITECTURE.md`, `SECRETS-CONTRACT.md`, `ONBOARDING.md`, `MIGRATION-RUNBOOK.md`, `PLATFORM-EVOLUTION.md` |
 | `tests/` | YAML, workflow contract, PHP env-guard, health_watch, and bootstrap tests |
 
 ## Versioning Policy
