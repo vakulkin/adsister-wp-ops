@@ -138,6 +138,10 @@ on:
         type: string
         required: false
         default: ''
+      extra_allowed_regex:
+        type: string
+        required: false
+        default: ''
       run_gitleaks:
         type: boolean
         required: false
@@ -192,6 +196,9 @@ jobs:
           DB_CNF_PATH: ${{ inputs.db_cnf_path }}
           SITE_URL: ${{ inputs.site_url }}
           POST_DEPLOY_HOOK: ${{ inputs.post_deploy_hook }}
+          MIN_DUMP_BYTES: ${{ inputs.min_dump_bytes }}
+          BACKUP_KEEP_COUNT: ${{ inputs.backup_keep_count }}
+          RELEASES_KEEP_COUNT: ${{ inputs.releases_keep_count }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
@@ -204,6 +211,18 @@ jobs:
           fi
           if [[ "$CONFIRM_INPUT" != "DEPLOY-PROD" ]]; then
             echo "ERROR: Confirmation input must equal 'DEPLOY-PROD'" >&2
+            exit 1
+          fi
+          if ! [[ "$MIN_DUMP_BYTES" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Invalid min_dump_bytes '${MIN_DUMP_BYTES}'" >&2
+            exit 1
+          fi
+          if ! [[ "$BACKUP_KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: Invalid backup_keep_count '${BACKUP_KEEP_COUNT}'" >&2
+            exit 1
+          fi
+          if ! [[ "$RELEASES_KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: Invalid releases_keep_count '${RELEASES_KEEP_COUNT}'" >&2
             exit 1
           fi
           validate_safe_path() {
@@ -250,6 +269,7 @@ jobs:
       php_version: ${{ inputs.php_version }}
       lint_paths: ${{ inputs.lint_paths }}
       extra_forbidden_regex: ${{ inputs.extra_forbidden_regex }}
+      extra_allowed_regex: ${{ inputs.extra_allowed_regex }}
       run_gitleaks: ${{ inputs.run_gitleaks }}
       gitleaks_targets: ${{ inputs.gitleaks_targets }}
       test_script: ${{ inputs.test_script }}
@@ -281,6 +301,12 @@ jobs:
           for var in DEPLOY_SSH_KEY DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KNOWN_HOSTS; do
             if [[ -z "${!var:-}" ]]; then
               echo "ERROR: Missing required secret ${var}" >&2
+              exit 1
+            fi
+          done
+          for var in DEPLOY_SSH_USER DEPLOY_SSH_HOST; do
+            if [[ "${!var}" == -* || "${!var}" =~ [[:space:]] ]]; then
+              echo "ERROR: Unsafe characters in ${var}" >&2
               exit 1
             fi
           done
@@ -364,11 +390,41 @@ jobs:
           .vscode/
           .idea/
           EOF
+          INCLUDES_FILE="${RUNNER_TEMP}/rsync-includes-combined.txt"
+          : > "$INCLUDES_FILE"
+          if [[ -d wp-content/plugins/litespeed-cache ]]; then
+            printf '%s\n' 'litespeed-cache/src/data_structure/*.sql' >> "$INCLUDES_FILE"
+          fi
+          if [[ -d wp-content/plugins/wordfence ]]; then
+            printf '%s\n' \
+              'wordfence/' \
+              'wordfence/lib/' \
+              'wordfence/lib/noc1.key' \
+              'wordfence/vendor/' \
+              'wordfence/vendor/wordfence/' \
+              'wordfence/vendor/wordfence/wf-waf/' \
+              'wordfence/vendor/wordfence/wf-waf/src/' \
+              'wordfence/vendor/wordfence/wf-waf/src/rules.key' \
+              'wordfence/vendor/wordfence/wf-waf/src/falsepositive.key' \
+              'wordfence/vendor/wordfence/wf-waf/src/cacert.pem' >> "$INCLUDES_FILE"
+          fi
+          if [[ -d wp-content/plugins/js_composer ]]; then
+            printf '%s\n' \
+              'js_composer/assets/lib/vendor/node_modules/' \
+              'js_composer/assets/lib/vendor/node_modules/***' >> "$INCLUDES_FILE"
+          fi
+          if [[ -f scripts/rsync-includes.txt ]]; then
+            tr -d '\r' < scripts/rsync-includes.txt >> "$INCLUDES_FILE"
+            printf '\n' >> "$INCLUDES_FILE"
+          fi
           if [[ -f scripts/rsync-excludes.txt ]]; then
-            cat scripts/rsync-excludes.txt >> "$EXCLUDES_FILE"
+            printf '\n' >> "$EXCLUDES_FILE"
+            tr -d '\r' < scripts/rsync-excludes.txt >> "$EXCLUDES_FILE"
+            printf '\n' >> "$EXCLUDES_FILE"
           fi
           echo "SSH_PORT=${PORT}" >> "$GITHUB_ENV"
           echo "EXCLUDES_FILE=${EXCLUDES_FILE}" >> "$GITHUB_ENV"
+          echo "INCLUDES_FILE=${INCLUDES_FILE}" >> "$GITHUB_ENV"
 
       - name: Stage code to off-docroot cache (two_phase_hardlink)
         if: ${{ inputs.deploy_strategy == 'two_phase_hardlink' }}
@@ -379,43 +435,50 @@ jobs:
           DEPLOY_CACHE_DIR: ${{ inputs.deploy_cache_dir }}
         run: |
           set -euo pipefail
+          STAGE_DIRS=""
+          for dir in plugins themes mu-plugins languages; do
+            if [[ -d "wp-content/${dir}" ]]; then
+              STAGE_DIRS="${STAGE_DIRS:+${STAGE_DIRS} }${dir}"
+            fi
+          done
+          if [[ -z "$STAGE_DIRS" ]]; then
+            echo "ERROR: No wp-content/{plugins,themes,mu-plugins,languages} directories found in repository" >&2
+            exit 1
+          fi
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15"
-          $SSH_CMD "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+          CACHE_REMOTE="$($SSH_CMD -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             DEPLOY_CACHE_DIR="$(printf '%q' "$DEPLOY_CACHE_DIR")" \
+            STAGE_DIRS="$(printf '%q' "$STAGE_DIRS")" \
             'bash -s' <<'REMOTE'
           set -euo pipefail
           case "$DEPLOY_CACHE_DIR" in
             '$HOME'/*) CACHE_PATH="$HOME/${DEPLOY_CACHE_DIR#\$HOME/}" ;;
             '~'/*) CACHE_PATH="$HOME/${DEPLOY_CACHE_DIR#\~/}" ;;
+            '$HOME'|'~') CACHE_PATH="$HOME" ;;
             *) CACHE_PATH="$DEPLOY_CACHE_DIR" ;;
           esac
-          mkdir -p \
-            "${CACHE_PATH}/wp-content/plugins" \
-            "${CACHE_PATH}/wp-content/themes" \
-            "${CACHE_PATH}/wp-content/mu-plugins" \
-            "${CACHE_PATH}/wp-content/languages"
+          mkdir -p "${CACHE_PATH}/wp-content"
           chmod 700 "${CACHE_PATH}"
+          for dir in plugins themes mu-plugins languages; do
+            case " ${STAGE_DIRS} " in
+              *" ${dir} "*) mkdir -p "${CACHE_PATH}/wp-content/${dir}" ;;
+              *) rm -rf -- "${CACHE_PATH}/wp-content/${dir}" ;;
+            esac
+          done
+          printf '%s\n' "${CACHE_PATH%/}"
           REMOTE
+          )"
+          if [[ "$CACHE_REMOTE" != /* ]]; then
+            echo "ERROR: Resolved deploy_cache_dir is not an absolute path: '${CACHE_REMOTE}'" >&2
+            exit 1
+          fi
 
-          CACHE_REMOTE="${DEPLOY_CACHE_DIR%/}"
           for dir in plugins themes mu-plugins languages; do
             if [[ -d "wp-content/${dir}" ]]; then
               echo "==> Staging wp-content/${dir}/ -> ${CACHE_REMOTE}/wp-content/${dir}/..."
-              rsync -rltzs --delete-delay --no-perms --no-owner --no-group --omit-dir-times \
+              rsync -rltzs --safe-links --delete-delay --no-perms --no-owner --no-group --omit-dir-times \
                 --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
-                --include='litespeed-cache/src/data_structure/*.sql' \
-                --include='wordfence/' \
-                --include='wordfence/lib/' \
-                --include='wordfence/lib/noc1.key' \
-                --include='wordfence/vendor/' \
-                --include='wordfence/vendor/wordfence/' \
-                --include='wordfence/vendor/wordfence/wf-waf/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/rules.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/falsepositive.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/cacert.pem' \
-                --include='js_composer/assets/lib/vendor/node_modules/' \
-                --include='js_composer/assets/lib/vendor/node_modules/***' \
+                --include-from="$INCLUDES_FILE" \
                 --exclude-from="$EXCLUDES_FILE" \
                 -e "$SSH_CMD" \
                 "wp-content/${dir}/" \
@@ -423,11 +486,16 @@ jobs:
             fi
           done
 
-          rsync -tz --no-perms --no-owner --no-group --omit-dir-times \
+          rsync -tzs --no-perms --no-owner --no-group --omit-dir-times \
             --chmod=Fu=rw,Fg=r,Fo=r \
             -e "$SSH_CMD" \
             "$EXCLUDES_FILE" \
             "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}:${CACHE_REMOTE}/rsync-excludes.txt"
+          rsync -tzs --no-perms --no-owner --no-group --omit-dir-times \
+            --chmod=Fu=rw,Fg=r,Fo=r \
+            -e "$SSH_CMD" \
+            "$INCLUDES_FILE" \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}:${CACHE_REMOTE}/rsync-includes.txt"
 
       - name: Pre-deploy DB backup & hardlink release snapshot
         shell: bash
@@ -453,7 +521,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             DEPLOY_SHA="$(printf '%q' "$DEPLOY_SHA")" \
             DEPLOY_STRATEGY="$(printf '%q' "$DEPLOY_STRATEGY")" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
@@ -547,6 +615,9 @@ jobs:
               fi
             done
             cp "${CACHE_PATH}/rsync-excludes.txt" "${TMP_REL}/rsync-excludes.txt"
+            if [[ -f "${CACHE_PATH}/rsync-includes.txt" ]]; then
+              cp "${CACHE_PATH}/rsync-includes.txt" "${TMP_REL}/rsync-includes.txt"
+            fi
             {
               echo "created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
               echo "deploy_sha=${DEPLOY_SHA}"
@@ -580,7 +651,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
             'bash -s' <<'REMOTE'
@@ -611,7 +682,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             DEPLOY_CACHE_DIR="$(printf '%q' "$DEPLOY_CACHE_DIR")" \
             'bash -s' <<'REMOTE'
@@ -628,25 +699,22 @@ jobs:
             *) R_PATH="$REMOTE_PATH" ;;
           esac
           EXCLUDES_FILE="${CACHE_PATH}/rsync-excludes.txt"
+          INCLUDES_FILE="${CACHE_PATH}/rsync-includes.txt"
           test -f "$EXCLUDES_FILE" || { echo "ERROR: Missing $EXCLUDES_FILE" >&2; exit 1; }
+          INC_ARGS=()
+          if [[ -f "$INCLUDES_FILE" ]]; then
+            INC_ARGS=(--include-from="$INCLUDES_FILE")
+          fi
           for dir in plugins themes mu-plugins languages; do
             if [[ -d "${CACHE_PATH}/wp-content/${dir}" ]]; then
+              if [[ -z "$(find "${CACHE_PATH}/wp-content/${dir}" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]]; then
+                echo "ERROR: Refusing to apply empty staged directory ${CACHE_PATH}/wp-content/${dir}" >&2
+                exit 1
+              fi
               echo "==> Applying wp-content/${dir}/ -> ${R_PATH%/}/wp-content/${dir}/..."
-              rsync -rlt --delay-updates --delete-after --no-perms --no-owner --no-group --omit-dir-times \
+              rsync -rlt --safe-links --delay-updates --delete-after --no-perms --no-owner --no-group --omit-dir-times \
                 --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
-                --include='litespeed-cache/src/data_structure/*.sql' \
-                --include='wordfence/' \
-                --include='wordfence/lib/' \
-                --include='wordfence/lib/noc1.key' \
-                --include='wordfence/vendor/' \
-                --include='wordfence/vendor/wordfence/' \
-                --include='wordfence/vendor/wordfence/wf-waf/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/rules.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/falsepositive.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/cacert.pem' \
-                --include='js_composer/assets/lib/vendor/node_modules/' \
-                --include='js_composer/assets/lib/vendor/node_modules/***' \
+                ${INC_ARGS[@]+"${INC_ARGS[@]}"} \
                 --exclude-from="$EXCLUDES_FILE" \
                 "${CACHE_PATH}/wp-content/${dir}/" \
                 "${R_PATH%/}/wp-content/${dir}/"
@@ -664,28 +732,35 @@ jobs:
         run: |
           set -euo pipefail
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15"
+          REMOTE_ABS="$REMOTE_PATH"
+          if [[ "$REMOTE_ABS" != /* ]]; then
+            REMOTE_ABS="$($SSH_CMD -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+              REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+              'bash -s' <<'REMOTE'
+          set -euo pipefail
+          case "$REMOTE_PATH" in
+            '$HOME'/*) printf '%s/%s\n' "$HOME" "${REMOTE_PATH#\$HOME/}" ;;
+            '~'/*) printf '%s/%s\n' "$HOME" "${REMOTE_PATH#\~/}" ;;
+            '$HOME'|'~') printf '%s\n' "$HOME" ;;
+            *) printf '%s\n' "$REMOTE_PATH" ;;
+          esac
+          REMOTE
+            )"
+          fi
+          if [[ "$REMOTE_ABS" != /* ]]; then
+            echo "ERROR: Resolved remote_path is not an absolute path: '${REMOTE_ABS}'" >&2
+            exit 1
+          fi
           for dir in plugins themes mu-plugins languages; do
             if [[ -d "wp-content/${dir}" ]]; then
               echo "==> Syncing wp-content/${dir}/ -> production..."
-              rsync -rltzs --delete-delay --no-perms --no-owner --no-group --omit-dir-times \
+              rsync -rltzs --safe-links --delete-delay --no-perms --no-owner --no-group --omit-dir-times \
                 --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
-                --include='litespeed-cache/src/data_structure/*.sql' \
-                --include='wordfence/' \
-                --include='wordfence/lib/' \
-                --include='wordfence/lib/noc1.key' \
-                --include='wordfence/vendor/' \
-                --include='wordfence/vendor/wordfence/' \
-                --include='wordfence/vendor/wordfence/wf-waf/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/rules.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/falsepositive.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/cacert.pem' \
-                --include='js_composer/assets/lib/vendor/node_modules/' \
-                --include='js_composer/assets/lib/vendor/node_modules/***' \
+                --include-from="$INCLUDES_FILE" \
                 --exclude-from="$EXCLUDES_FILE" \
                 -e "$SSH_CMD" \
                 "wp-content/${dir}/" \
-                "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}:${REMOTE_PATH%/}/wp-content/${dir}/"
+                "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}:${REMOTE_ABS%/}/wp-content/${dir}/"
             fi
           done
 
@@ -711,7 +786,7 @@ jobs:
               -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
               -o BatchMode=yes -o ConnectTimeout=15 \
-              "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+              -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
               "REMOTE_PATH=$(printf '%q' "$REMOTE_PATH") WP_CLI_CMD=$(printf '%q' "$WP_CLI_CMD") bash -c $(printf '%q' "$REMOTE_EXEC")" \
               < "$HOOK_PATH"
           else
@@ -735,7 +810,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
             RUN_DB_UPDATES="$(printf '%q' "$RUN_DB_UPDATES")" \
@@ -834,7 +909,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
             'bash -s' <<'REMOTE'
@@ -870,9 +945,13 @@ jobs:
           trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
           read -r -a routes <<< "${SMOKE_ROUTES}"
           for route in "${routes[@]}"; do
+            if ! [[ "$route" =~ ^/[A-Za-z0-9_./?=\&%-]*$ ]]; then
+              echo "ERROR: Invalid smoke route '${route}'" >&2
+              exit 1
+            fi
             TARGET="${SITE_URL%/}${route}"
-            HTTP_CODE="$(curl -sS -L -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
-              --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
+            HTTP_CODE="$(curl -sS -L --proto-redir '=https,http' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+              --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -- "$TARGET")"
             echo "Smoke check ${TARGET}: HTTP ${HTTP_CODE}"
             test "$HTTP_CODE" = "200"
             if [[ "$route" != /wp-json* ]]; then

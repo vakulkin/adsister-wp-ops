@@ -80,28 +80,107 @@ for f in "${REPO_ROOT}"/templates/workflows/*.yml; do
 done
 pass "All template caller workflows pin @v1"
 
-# 4b. Template caller with:/secrets: keys must exist in target reusable workflow_call
-if command -v ruby >/dev/null 2>&1; then
-	for wf in ci.yml deploy-staging.yml deploy-prod.yml rollback-prod.yml wp-core-update.yml; do
-		if ruby -ryaml -e '
+# 4b. Template caller with:/secrets:/uses: must match target reusable workflow_call contract
+verify_caller_contract() {
+	local target_file="$1" caller_file="$2" wf_name="$3"
+	if command -v ruby >/dev/null 2>&1; then
+		ruby -ryaml -e '
 			target = YAML.load_file(ARGV[0])
 			caller = YAML.load_file(ARGV[1])
+			wf_name = ARGV[2]
 			wc = (target["on"] || target[true] || {})["workflow_call"] || {}
-			allowed_inputs = (wc["inputs"] || {}).keys
-			allowed_secrets = (wc["secrets"] || {}).keys
-			caller_job = (caller["jobs"] || {}).values.first || {}
-			bad_in = ((caller_job["with"] || {}).keys) - allowed_inputs
-			bad_sec = ((caller_job["secrets"] || {}).keys) - allowed_secrets
-			unless bad_in.empty? && bad_sec.empty?
-				warn "Contract mismatch in #{ARGV[1]}: unknown with=#{bad_in} secrets=#{bad_sec}"
+			inputs = wc["inputs"] || {}
+			secrets = wc["secrets"] || {}
+			allowed_inputs = inputs.keys
+			allowed_secrets = secrets.keys
+			req_inputs = inputs.select { |_k, v| v.is_a?(Hash) && v["required"] == true }.keys
+			req_secrets = secrets.select { |_k, v| v.is_a?(Hash) && v["required"] == true }.keys
+			jobs = caller["jobs"] || {}
+			if jobs.empty?
+				warn "No jobs defined in #{ARGV[1]}"
 				exit 1
 			end
-		' "${REPO_ROOT}/.github/workflows/${wf}" "${REPO_ROOT}/templates/workflows/${wf}"; then
-			pass "Template ${wf} matches reusable workflow_call contract"
-		else
-			fail "Template ${wf} violates reusable workflow_call contract"
-		fi
-	done
+			jobs.each do |jname, job|
+				uses_ref = job["uses"].to_s
+				unless uses_ref.match?(%r{/\.github/workflows/#{Regexp.escape(wf_name)}@v1$})
+					warn "Bad uses target in #{ARGV[1]} job #{jname}: #{uses_ref}"
+					exit 1
+				end
+				c_in = (job["with"] || {}).keys
+				c_sec = (job["secrets"] || {}).keys
+				bad_in = c_in - allowed_inputs
+				bad_sec = c_sec - allowed_secrets
+				miss_in = req_inputs - c_in
+				miss_sec = req_secrets - c_sec
+				unless bad_in.empty? && bad_sec.empty? && miss_in.empty? && miss_sec.empty?
+					warn "Contract mismatch in #{ARGV[1]}: unknown with=#{bad_in} secrets=#{bad_sec} missing with=#{miss_in} secrets=#{miss_sec}"
+					exit 1
+				end
+			end
+		' "$target_file" "$caller_file" "$wf_name"
+	elif command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+		python3 - "$target_file" "$caller_file" "$wf_name" <<'PY'
+import re, sys, yaml
+target = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+caller = yaml.safe_load(open(sys.argv[2], encoding="utf-8"))
+wf_name = sys.argv[3]
+on_sec = target.get("on") or target.get(True) or {}
+wc = on_sec.get("workflow_call") or {}
+inputs = wc.get("inputs") or {}
+secrets = wc.get("secrets") or {}
+allowed_in = set(inputs.keys())
+allowed_sec = set(secrets.keys())
+req_in = {k for k, v in inputs.items() if isinstance(v, dict) and v.get("required") is True}
+req_sec = {k for k, v in secrets.items() if isinstance(v, dict) and v.get("required") is True}
+jobs = caller.get("jobs") or {}
+if not jobs:
+    sys.exit(f"No jobs defined in {sys.argv[2]}")
+pat = re.compile(rf"/\.github/workflows/{re.escape(wf_name)}@v1$")
+for jname, job in jobs.items():
+    uses_ref = str(job.get("uses") or "")
+    if not pat.search(uses_ref):
+        sys.exit(f"Bad uses target in {sys.argv[2]} job {jname}: {uses_ref}")
+    c_in = set((job.get("with") or {}).keys())
+    c_sec = set((job.get("secrets") or {}).keys())
+    bad_in, bad_sec = sorted(c_in - allowed_in), sorted(c_sec - allowed_sec)
+    miss_in, miss_sec = sorted(req_in - c_in), sorted(req_sec - c_sec)
+    if bad_in or bad_sec or miss_in or miss_sec:
+        sys.exit(f"Contract mismatch in {sys.argv[2]}: unknown with={bad_in} secrets={bad_sec} missing with={miss_in} secrets={miss_sec}")
+PY
+	else
+		echo "ERROR: Neither ruby+yaml nor python3+PyYAML available for contract verification" >&2
+		return 1
+	fi
+}
+
+for wf in ci.yml deploy-staging.yml deploy-prod.yml rollback-prod.yml wp-core-update.yml; do
+	if verify_caller_contract "${REPO_ROOT}/.github/workflows/${wf}" "${REPO_ROOT}/templates/workflows/${wf}" "$wf"; then
+		pass "Template ${wf} matches reusable workflow_call contract"
+	else
+		fail "Template ${wf} violates reusable workflow_call contract"
+	fi
+done
+
+# 4c. Hardening assertions for CI & deploy workflows
+if grep -q 'awk '\''\$1 == "120000"' "${REPO_ROOT}/.github/workflows/ci.yml"; then
+	pass "ci.yml rejects tracked symlinks (120000)"
+else
+	fail "ci.yml missing tracked symlink (120000) check"
+fi
+if grep -q 'sha256sum -c -' "${REPO_ROOT}/.github/workflows/ci.yml" && grep -q 'sha256sum -c -' "${REPO_ROOT}/.github/workflows/self-ci.yml"; then
+	pass "ci.yml and self-ci.yml verify SHA-256 checksums"
+else
+	fail "Missing SHA-256 checksum verification in ci.yml or self-ci.yml"
+fi
+if grep -q -- '--safe-links' "${REPO_ROOT}/.github/workflows/deploy-staging.yml" && grep -q -- '--safe-links' "${REPO_ROOT}/.github/workflows/deploy-prod.yml"; then
+	pass "Deploy workflows pass --safe-links to rsync"
+else
+	fail "Deploy workflows missing --safe-links in rsync"
+fi
+if grep -q 'for var in DEPLOY_SSH_USER DEPLOY_SSH_HOST;' "${REPO_ROOT}/.github/workflows/deploy-prod.yml"; then
+	pass "deploy-prod.yml validates DEPLOY_SSH_USER and DEPLOY_SSH_HOST"
+else
+	fail "deploy-prod.yml missing DEPLOY_SSH_USER/DEPLOY_SSH_HOST validation"
 fi
 
 # 5. Embedded rsync excludes in deploy workflows must match config/rsync-excludes-base.txt
@@ -111,9 +190,11 @@ for wf in deploy-staging.yml deploy-prod.yml; do
 	EXTRACTED="$(awk '
 		/cat > "\$EXCLUDES_FILE" <<'\''EOF'\''/ { in_block=1; next }
 		in_block && /^[[:space:]]*EOF[[:space:]]*$/ { in_block=0; next }
-		in_block { gsub(/^[[:space:]]+/, ""); if ($0 != "") print }
+		in_block { gsub(/^[[:space:]]+/, ""); if ($0 != "" && $0 !~ /^#/) print }
 	' "$path" | sort)"
-	if [[ "$BASE_EXCLUDES" == "$EXTRACTED" ]]; then
+	if [[ -z "$EXTRACTED" ]]; then
+		fail "${wf} extracted empty excludes list"
+	elif [[ "$BASE_EXCLUDES" == "$EXTRACTED" ]]; then
 		pass "${wf} embedded excludes match config/rsync-excludes-base.txt"
 	else
 		fail "${wf} embedded excludes drifted from config/rsync-excludes-base.txt"
@@ -134,14 +215,16 @@ scan_bad_ips() {
 		--exclude-dir=.git \
 		--exclude='test-workflows.sh' \
 		| while IFS= read -r hit; do
-			ip="$(printf '%s' "$hit" | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
+			body="${hit#*:}"
+			body="${body#*:}"
+			ip="$(printf '%s' "$body" | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
 			ok=1
 			old_ifs="$IFS"
 			IFS='.'
 			set -- $ip
 			IFS="$old_ifs"
 			for oct in "$@"; do
-				if [[ "$oct" -gt 255 ]]; then ok=0; fi
+				if (( 10#$oct > 255 )); then ok=0; fi
 			done
 			[[ "$ok" -eq 1 ]] || continue
 			case "$ip" in

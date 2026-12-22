@@ -2,7 +2,7 @@
 
 Unified, anonymized, B-Strict CI/CD & operations platform for WordPress + WooCommerce storefronts deployed across heterogeneous hosting providers (Hostinger Cloud, cPanel/LiteSpeed, dhosting Alt-PHP).
 
-Each client repository stays thin (only 5 caller workflows of ~20–45 lines, `scripts/ci-test.sh`, and `scripts/rsync-excludes.txt`) and pins a versioned release tag (`@v1`) of this repository.
+Each client repository stays thin (only 5 caller workflows of ~20–45 lines, `scripts/ci-test.sh`, `scripts/rsync-excludes.txt`, `scripts/rsync-includes.txt`, and `scripts/git-hooks/pre-push`) and pins a versioned release tag (`@v1`) of this repository.
 
 > **Public-safe repository:** Contains zero real client domains, IP addresses, usernames, server paths, database names, or credentials.
 
@@ -33,9 +33,9 @@ Supported `--profile` values: `hostinger`, `cpanel`, `dhosting`.
 | `ops/health_watch.sh` + `ops/health_watch.env.example` | Parameterized server monitor (Telegram + Healthchecks.io) |
 | `scripts/bootstrap-site.sh` | Generates caller workflows & helper scripts for a site |
 | `templates/workflows/` | Reference thin caller wrappers pinned to `@v1` |
-| `templates/scripts/` | `ci-test.sh`, `rsync-excludes.txt`, `git-hooks/pre-push` |
+| `templates/scripts/` | `ci-test.sh`, `rsync-excludes.txt`, `rsync-includes.txt`, `git-hooks/pre-push` |
 | `templates/examples/` | Anonymized Hostinger, cPanel, and dhosting profiles |
-| `docs/` | `ARCHITECTURE.md`, `SECRETS-CONTRACT.md`, `ONBOARDING.md`, `MCP-READONLY-GUARD.md` |
+| `docs/` | `ARCHITECTURE.md`, `SECRETS-CONTRACT.md`, `ONBOARDING.md`, `MIGRATION-RUNBOOK.md`, `PLATFORM-EVOLUTION.md`, `MCP-READONLY-GUARD.md` |
 | `tests/` | YAML, workflow contract, PHP env-guard, health_watch, and bootstrap tests |
 
 ## Versioning Policy

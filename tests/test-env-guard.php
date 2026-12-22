@@ -180,23 +180,40 @@ $hardening_code = $bootstrap . "\n"
 	. "\$err_empty = adsister_env_guard_block_http(false, [], 'not-a-url');\n"
 	. "\$redir_threw = false;\n"
 	. "try { \$loc = 'https://api.payments.example.net/hook?k=1'; adsister_env_guard_block_redirect(\$loc); } catch (\\RuntimeException \$e) { \$redir_threw = true; }\n"
-	. "\$sym_target = tempnam(sys_get_temp_dir(), 'adsister_sym_t_');\n"
-	. "\$sym_path = sys_get_temp_dir() . '/adsister_sym_' . getmypid() . '.log';\n"
-	. "@unlink(\$sym_path); symlink(\$sym_target, \$sym_path);\n"
-	. "ob_start(); adsister_env_guard_render_link_guard_js(); \$js_out = ob_get_clean();\n"
+	. "\$redir_rel_ok = true;\n"
+	. "try { \$rel = '/checkout/?step=2'; adsister_env_guard_block_redirect(\$rel); } catch (\\RuntimeException \$e) { \$redir_rel_ok = false; }\n"
+	. "\$redir_proto_threw = false;\n"
+	. "try { \$pl = '//api.payments.example.net/hook'; adsister_env_guard_block_redirect(\$pl); } catch (\\RuntimeException \$e) { \$redir_proto_threw = true; }\n"
+	. "\$redir_single_slash_threw = false;\n"
+	. "try { \$sl = 'https:/api.payments.example.net/hook'; adsister_env_guard_block_redirect(\$sl); } catch (\\RuntimeException \$e) { \$redir_single_slash_threw = true; }\n"
+	. "\$redir_noslash_threw = false;\n"
+	. "try { \$ns = 'https:api.payments.example.net'; adsister_env_guard_block_redirect(\$ns); } catch (\\RuntimeException \$e) { \$redir_noslash_threw = true; }\n"
+	. "\$redir_backslash_threw = false;\n"
+	. "try { \$bs = '/\\\\api.payments.example.net/hook'; adsister_env_guard_block_redirect(\$bs); } catch (\\RuntimeException \$e) { \$redir_backslash_threw = true; }\n"
+	. "\$http_backslash_blocked = adsister_env_guard_block_http(false, [], 'http://allowed.example.com\\\\@api.payments.example.net/pay') instanceof WP_Error;\n"
+	. "\$js_fpm_ok = adsister_env_guard_should_render_link_guard_js('fpm-fcgi');\n"
+	. "\$js_cli_no = adsister_env_guard_should_render_link_guard_js('cli');\n"
 	. "define('REST_REQUEST', true);\n"
+	. "\$js_rest_no = adsister_env_guard_should_render_link_guard_js('fpm-fcgi');\n"
 	. "ob_start(); adsister_env_guard_render_link_guard_js(); \$js_rest = ob_get_clean();\n"
 	. "\$http_prios = [];\n"
 	. "foreach (\$GLOBALS['__hooks'] as \$h) { if (\$h['tag'] === 'pre_http_request') { \$http_prios[] = \$h['prio']; } }\n"
-	. "unlink(\$sym_path); unlink(\$sym_target);\n"
 	. "echo json_encode([\n"
 	. "  'active' => defined('ADSISTER_ENV_GUARD_ACTIVE') && ADSISTER_ENV_GUARD_ACTIVE,\n"
 	. "  'log_outside_content' => strpos(\$default_log, WP_CONTENT_DIR) === false,\n"
 	. "  'q_redacted' => \$err_q instanceof WP_Error && strpos(\$err_q->message, 'SUPERSECRET') === false,\n"
 	. "  'empty_blocked' => \$err_empty instanceof WP_Error,\n"
 	. "  'redir_threw' => \$redir_threw,\n"
+	. "  'redir_rel_ok' => \$redir_rel_ok,\n"
+	. "  'redir_proto_threw' => \$redir_proto_threw,\n"
+	. "  'redir_single_slash_threw' => \$redir_single_slash_threw,\n"
+	. "  'redir_noslash_threw' => \$redir_noslash_threw,\n"
+	. "  'redir_backslash_threw' => \$redir_backslash_threw,\n"
+	. "  'http_backslash_blocked' => \$http_backslash_blocked,\n"
 	. "  'http_prio_max' => in_array(PHP_INT_MAX, \$http_prios, true),\n"
-	. "  'js_rendered' => strpos(\$js_out, '<script>') !== false,\n"
+	. "  'js_fpm_ok' => \$js_fpm_ok,\n"
+	. "  'js_cli_no' => \$js_cli_no,\n"
+	. "  'js_rest_no' => \$js_rest_no,\n"
 	. "  'js_rest_suppressed' => \$js_rest === '',\n"
 	. "]);\n";
 $res = run_in_subprocess( $hardening_code );
@@ -207,9 +224,17 @@ assert_same( true, $data['log_outside_content'], 'default mail-trap log outside 
 assert_same( true, $data['q_redacted'], 'query secret redacted from WP_Error' );
 assert_same( true, $data['empty_blocked'], 'invalid/empty host fails closed' );
 assert_same( true, $data['redir_threw'], 'blocked redirect throws RuntimeException' );
+assert_same( true, $data['redir_rel_ok'], 'relative redirect allowed on staging' );
+assert_same( true, $data['redir_proto_threw'], 'protocol-relative blocked redirect throws RuntimeException' );
+assert_same( true, $data['redir_single_slash_threw'], 'single-slash scheme redirect blocked' );
+assert_same( true, $data['redir_noslash_threw'], 'no-slash scheme redirect blocked' );
+assert_same( true, $data['redir_backslash_threw'], 'backslash redirect blocked' );
+assert_same( true, $data['http_backslash_blocked'], 'backslash authority HTTP request blocked' );
 assert_same( true, $data['http_prio_max'], 'pre_http_request registered at PHP_INT_MAX' );
-assert_same( false, $data['js_rendered'], 'link guard JS suppressed in CLI SAPI' );
-assert_same( true, $data['js_rest_suppressed'], 'link guard JS suppressed on REST_REQUEST' );
+assert_same( true, $data['js_fpm_ok'], 'link guard JS allowed under fpm-fcgi before REST_REQUEST' );
+assert_same( false, $data['js_cli_no'], 'link guard JS suppressed in CLI SAPI' );
+assert_same( false, $data['js_rest_no'], 'link guard JS suppressed under fpm-fcgi when REST_REQUEST=true' );
+assert_same( true, $data['js_rest_suppressed'], 'render_link_guard_js outputs empty string on REST_REQUEST' );
 $guard_src = file_get_contents( $guard_file );
 assert_true( strpos( $guard_src, 'JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT' ) !== false, 'link guard JS uses safe JSON hex-escape flags' );
 
@@ -230,16 +255,16 @@ assert_same( 'SAFE', file_get_contents( $sym_target ), 'symlink mail-trap target
 unlink( $sym_link );
 unlink( $sym_target );
 
-// 2d. ADSISTER_ENV_DEFAULT fallback activates when wp_get_environment_type() returns empty
+// 2d. ADSISTER_ENV_DEFAULT takes precedence even when WP core wp_get_environment_type() returns 'production'
 $fallback_code = $bootstrap . "\n"
-	. "\$GLOBALS['__env'] = '';\n"
+	. "\$GLOBALS['__env'] = 'production';\n"
 	. "define('ADSISTER_ENV_DEFAULT', 'staging');\n"
 	. "require " . var_export( $guard_file, true ) . ";\n"
 	. "echo json_encode(['active' => defined('ADSISTER_ENV_GUARD_ACTIVE') && ADSISTER_ENV_GUARD_ACTIVE]);\n";
 $res = run_in_subprocess( $fallback_code );
 assert_same( 0, $res['status'], 'fallback subprocess exited 0' );
 $data = json_decode( $res['output'], true );
-assert_same( true, $data['active'], 'ADSISTER_ENV_DEFAULT fallback activates guard' );
+assert_same( true, $data['active'], 'ADSISTER_ENV_DEFAULT fallback activates guard over WP default production' );
 
 // 3. Local mode without optional constants: no pre_http_request or wp_footer JS guard
 $local_code = $bootstrap . "\n"

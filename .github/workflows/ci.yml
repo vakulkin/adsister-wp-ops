@@ -23,6 +23,11 @@ on:
         type: string
         required: false
         default: ''
+      extra_allowed_regex:
+        description: 'Optional extra extended regex allowed through the forbidden tracked-path guard (site-specific plugin runtime assets)'
+        type: string
+        required: false
+        default: ''
       run_gitleaks:
         description: 'Run gitleaks secret scan against target dirs and commit range'
         type: boolean
@@ -33,6 +38,11 @@ on:
         type: string
         required: false
         default: '8.30.1'
+      gitleaks_sha256:
+        description: 'Optional pinned SHA-256 hex digest for the gitleaks linux_x64 release tarball'
+        type: string
+        required: false
+        default: ''
       gitleaks_targets:
         description: 'Space-separated directories to scan with gitleaks --no-git'
         type: string
@@ -73,7 +83,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Reject embedded gitlinks (mode 160000)
+      - name: Reject embedded gitlinks (160000) and symlinks (120000)
         shell: bash
         run: |
           set -euo pipefail
@@ -83,21 +93,57 @@ jobs:
             echo "$gitlinks" >&2
             exit 1
           fi
-          echo "OK: 0 embedded gitlinks"
+          symlinks="$(git ls-files -s | awk '$1 == "120000" { print $4 }')"
+          if [[ -n "$symlinks" ]]; then
+            echo "ERROR: Tracked symlinks (120000) are forbidden:" >&2
+            echo "$symlinks" >&2
+            exit 1
+          fi
+          echo "OK: 0 embedded gitlinks and 0 symlinks"
 
       - name: Reject forbidden B-Strict tracked paths
         shell: bash
         env:
           EXTRA_FORBIDDEN_REGEX: ${{ inputs.extra_forbidden_regex }}
+          EXTRA_ALLOWED_REGEX: ${{ inputs.extra_allowed_regex }}
         run: |
           set -euo pipefail
+          for rx_var in EXTRA_FORBIDDEN_REGEX EXTRA_ALLOWED_REGEX; do
+            rx_val="${!rx_var:-}"
+            if [[ "$rx_val" == *$'\n'* || "$rx_val" == *$'\r'* ]]; then
+              echo "ERROR: ${rx_var} must not contain newlines" >&2
+              exit 1
+            fi
+          done
+          run_grep_filter() {
+            local mode="$1" pattern="$2"
+            local out rc=0
+            set +e
+            out="$(grep "$mode" -e "$pattern")"
+            rc=$?
+            set -e
+            if [[ "$rc" -ge 2 ]]; then
+              echo "ERROR: Invalid regex passed to grep ${mode}: ${pattern}" >&2
+              exit 1
+            fi
+            printf '%s' "$out"
+          }
           BASE_PATTERN='^(wp-admin/|wp-includes/|wp-config(-local)?\.php$|_audit/|index\.php$|xmlrpc\.php$|readme\.html$|license\.txt$)|(^|/)\.htaccess$|(^|/)\.htpasswd$|(^|/)\.env(\.|$)|^wp-content/(uploads|cache|litespeed|wflogs|upgrade|upgrade-temp-backup|ai1wm-backups|pwaforwp-private)/|^wp-content/(object-cache|advanced-cache)\.php$|(^|/)dummy-data/|\.(zip|tar|tar\.gz|tgz|sql|sql\.gz|my\.cnf|log|pem|key|p12|po~)$'
           if [[ -n "${EXTRA_FORBIDDEN_REGEX:-}" ]]; then
             FULL_PATTERN="(${BASE_PATTERN})|(${EXTRA_FORBIDDEN_REGEX})"
           else
             FULL_PATTERN="${BASE_PATTERN}"
           fi
-          forbidden="$(git ls-files | grep -E "$FULL_PATTERN" | grep -Ev '^wp-content/plugins/(litespeed-cache/src/data_structure/[^/]+\.sql|wordfence/(vendor/wordfence/wf-waf/src/(rules\.key|falsepositive\.key|cacert\.pem)|lib/noc1\.key))$' || true)"
+          forbidden="$(git ls-files | run_grep_filter -E "$FULL_PATTERN")"
+          if [[ -n "$forbidden" && -d wp-content/plugins/litespeed-cache ]]; then
+            forbidden="$(printf '%s\n' "$forbidden" | run_grep_filter -Ev '^wp-content/plugins/litespeed-cache/src/data_structure/[^/]+\.sql$')"
+          fi
+          if [[ -n "$forbidden" && -d wp-content/plugins/wordfence ]]; then
+            forbidden="$(printf '%s\n' "$forbidden" | run_grep_filter -Ev '^wp-content/plugins/wordfence/(vendor/wordfence/wf-waf/src/(rules\.key|falsepositive\.key|cacert\.pem)|lib/noc1\.key)$')"
+          fi
+          if [[ -n "${EXTRA_ALLOWED_REGEX:-}" && -n "$forbidden" ]]; then
+            forbidden="$(printf '%s\n' "$forbidden" | run_grep_filter -Ev "$EXTRA_ALLOWED_REGEX")"
+          fi
           if [[ -n "$forbidden" ]]; then
             echo "ERROR: Forbidden B-Strict paths are tracked in Git:" >&2
             echo "$forbidden" >&2
@@ -128,6 +174,7 @@ jobs:
         shell: bash
         env:
           GITLEAKS_VERSION: ${{ inputs.gitleaks_version }}
+          GITLEAKS_SHA256: ${{ inputs.gitleaks_sha256 }}
           GITLEAKS_TARGETS: ${{ inputs.gitleaks_targets }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
@@ -139,9 +186,28 @@ jobs:
             echo "ERROR: Invalid gitleaks_version '$GITLEAKS_VERSION'" >&2
             exit 1
           fi
+          TARBALL="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
           GITLEAKS_BIN="${RUNNER_TEMP}/gitleaks"
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-            | tar -xz -C "${RUNNER_TEMP}" gitleaks
+          curl -fsSL -o "${RUNNER_TEMP}/${TARBALL}" "${BASE_URL}/${TARBALL}"
+          if [[ -n "${GITLEAKS_SHA256:-}" ]]; then
+            if ! [[ "$GITLEAKS_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "ERROR: Invalid gitleaks_sha256 '${GITLEAKS_SHA256}'" >&2
+              exit 1
+            fi
+            EXPECTED_LINE="${GITLEAKS_SHA256}  ${TARBALL}"
+          else
+            CHECKSUMS_FILE="${RUNNER_TEMP}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+            curl -fsSL -o "$CHECKSUMS_FILE" "${BASE_URL}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+            EXPECTED_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+${TARBALL//./\\.}$" "$CHECKSUMS_FILE" | head -n 1 || true)"
+            if [[ -z "$EXPECTED_LINE" ]]; then
+              echo "ERROR: Could not find SHA-256 checksum for ${TARBALL}" >&2
+              exit 1
+            fi
+          fi
+          (cd "${RUNNER_TEMP}" && printf '%s\n' "$EXPECTED_LINE" | sha256sum -c -)
+          tar -xzf "${RUNNER_TEMP}/${TARBALL}" -C "${RUNNER_TEMP}" gitleaks
+          rm -f "${RUNNER_TEMP}/${TARBALL}" "${RUNNER_TEMP}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
           chmod +x "${GITLEAKS_BIN}"
 
           read -r -a targets <<< "${GITLEAKS_TARGETS}"
@@ -211,6 +277,10 @@ jobs:
           if [[ -z "${TEST_SCRIPT:-}" ]]; then
             echo "SKIP: test_script is empty."
             exit 0
+          fi
+          if [[ "$TEST_SCRIPT" == /* || "$TEST_SCRIPT" == -* || "$TEST_SCRIPT" == *..* || "$TEST_SCRIPT" == *$'\n'* || "$TEST_SCRIPT" == *$'\r'* ]]; then
+            echo "ERROR: Unsafe repo-relative test_script '${TEST_SCRIPT}'" >&2
+            exit 1
           fi
           if [[ ! -f "$TEST_SCRIPT" ]]; then
             echo "SKIP: ${TEST_SCRIPT} not found in repository."

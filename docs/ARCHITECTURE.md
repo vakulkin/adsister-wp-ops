@@ -15,8 +15,11 @@ Each private client repository keeps only:
 - `.github/workflows/{ci,deploy-staging,deploy-prod,rollback-prod,wp-core-update}.yml` (thin caller wrappers pinned to `@v1`).
 - `scripts/ci-test.sh` (single entrypoint wrapping PHPUnit, standalone PHP scripts, or shell suites).
 - `scripts/rsync-excludes.txt` (only patterns unique to that storefront).
+- `scripts/rsync-includes.txt` (optional site-specific plugin runtime assets, paired with `extra_allowed_regex` in caller workflows).
 - `scripts/git-hooks/pre-push` (blocks accidental pushes to `main`).
 - Optional `post_deploy_hook` script (`.php` or `.sh`) for site-specific migrations.
+
+See [PLATFORM-EVOLUTION.md](PLATFORM-EVOLUTION.md) for the skeleton vs. site-passport boundary, hardlink retention policy, and release rollout cadence.
 
 ## Layer 3 — Unified Runtime Guard & Server Monitoring
 - `mu-plugins/00-adsister-env-guard.php`: strict production no-op; traps `wp_mail` + PHPMailer (JSONL), disables WC webhooks, blocks configured outbound HTTP hosts, enforces `noindex` / `blog_public=0`, adds Admin Bar badge, optionally rewrites production URLs in browser, and fixes WoodMart OTF missing local upload URLs.
@@ -35,4 +38,4 @@ Rules:
 - Never bundle multiple clients' API tokens into a single MCP plugin.
 - Keep read-only defaults wherever the provider supports it.
 - Toggle client-specific MCP plugins manually only while working on that storefront to avoid cross-client calls and tool-context bloat.
-- Enforce physical read-only MCP access locally via a global fail-closed `PreToolUse` hook and macOS `chflags uchg` — see [MCP-READONLY-GUARD.md](MCP-READONLY-GUARD.md).
+- Enforce programmatic 3-tier MCP & CLI access control locally (`allow` / `force_ask` / `deny`) via a global fail-closed `PreToolUse` hook and macOS `chflags uchg` — see [MCP-READONLY-GUARD.md](MCP-READONLY-GUARD.md).

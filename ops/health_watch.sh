@@ -64,6 +64,19 @@ load_env_file() {
 		echo "ERR: Env file must be owned by current user: ${file}" >&2
 		exit 2
 	fi
+	local mode=""
+	if mode="$(stat -f '%Lp' "$file" 2>/dev/null)"; then
+		:
+	elif mode="$(stat -c '%a' "$file" 2>/dev/null)"; then
+		:
+	else
+		echo "ERR: Unable to determine permissions for env file: ${file}" >&2
+		exit 2
+	fi
+	if ! [[ "$mode" =~ ^[0-7]+$ ]] || (( (8#$mode & 8#077) != 0 )); then
+		echo "ERR: Env file must not be group/world accessible (got mode ${mode}, expected 600 or 400): ${file}" >&2
+		exit 2
+	fi
 	local line key val first_ch last_ch
 	while IFS= read -r line || [[ -n "$line" ]]; do
 		line="${line%$'\r'}"
@@ -136,6 +149,14 @@ TELEGRAM_API_BASE="${TELEGRAM_API_BASE:-https://api.telegram.org}"
 HC_PING_URL="${HC_PING_URL:-}"
 LOADAVG_FILE="${LOADAVG_FILE:-/proc/loadavg}"
 
+reject_crlf() {
+	local label="$1" val="$2"
+	if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+		echo "ERR: ${label} must not contain CR/LF characters" >&2
+		return 2
+	fi
+}
+
 curl_escape_config_val() {
 	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
@@ -150,17 +171,31 @@ send_telegram() {
 		echo "ERR: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required" >&2
 		return 2
 	fi
-	if ! [[ "$TELEGRAM_API_BASE" =~ ^https:// ]]; then
-		echo "ERR: TELEGRAM_API_BASE must use https://" >&2
+	reject_crlf "TELEGRAM_API_BASE" "$TELEGRAM_API_BASE" || return 2
+	reject_crlf "TELEGRAM_BOT_TOKEN" "$TELEGRAM_BOT_TOKEN" || return 2
+	reject_crlf "TELEGRAM_CHAT_ID" "$TELEGRAM_CHAT_ID" || return 2
+	if ! [[ "$TELEGRAM_API_BASE" =~ ^https://[^[:space:]]+$ ]]; then
+		echo "ERR: TELEGRAM_API_BASE must use https:// with no whitespace" >&2
 		return 2
 	fi
-	local api_url
+	if ! [[ "$TELEGRAM_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+		echo "ERR: Invalid TELEGRAM_BOT_TOKEN format" >&2
+		return 2
+	fi
+	local api_url esc_chat_id esc_msg_file msg_file rc=0
 	api_url="$(curl_escape_config_val "${TELEGRAM_API_BASE%/}/bot${TELEGRAM_BOT_TOKEN}/sendMessage")"
-	printf 'url = "%s"\n' "$api_url" | curl -fsS --max-time 15 \
-		-X POST -K - \
-		--data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-		--data-urlencode "text=${msg}" \
-		--data-urlencode "disable_web_page_preview=true" >/dev/null
+	esc_chat_id="$(curl_escape_config_val "$TELEGRAM_CHAT_ID")"
+	msg_file="$(umask 077 && mktemp)"
+	printf '%s' "$msg" > "$msg_file"
+	esc_msg_file="$(curl_escape_config_val "$msg_file")"
+	{
+		printf 'url = "%s"\n' "$api_url"
+		printf 'data-urlencode = "chat_id=%s"\n' "$esc_chat_id"
+		printf 'data-urlencode = "text@%s"\n' "$esc_msg_file"
+		printf 'data-urlencode = "disable_web_page_preview=true"\n'
+	} | curl -fsS --max-time 15 -X POST -K - >/dev/null || rc=$?
+	rm -f "$msg_file"
+	return "$rc"
 }
 
 ping_healthchecks() {
@@ -168,8 +203,8 @@ ping_healthchecks() {
 	if [[ -z "$HC_PING_URL" || "$DRY_RUN" -eq 1 ]]; then
 		return 0
 	fi
-	if ! [[ "$HC_PING_URL" =~ ^https:// ]]; then
-		echo "ERR: HC_PING_URL must use https://" >&2
+	if ! reject_crlf "HC_PING_URL" "$HC_PING_URL" || ! [[ "$HC_PING_URL" =~ ^https://[^[:space:]]+$ ]]; then
+		echo "ERR: HC_PING_URL must use https:// with no whitespace or control characters" >&2
 		return 0
 	fi
 	local target="${HC_PING_URL%/}"

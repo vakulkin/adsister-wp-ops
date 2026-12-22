@@ -150,6 +150,12 @@ jobs:
               exit 1
             fi
           done
+          for var in DEPLOY_SSH_USER DEPLOY_SSH_HOST; do
+            if [[ "${!var}" == -* || "${!var}" =~ [[:space:]] ]]; then
+              echo "ERROR: Unsafe characters in ${var}" >&2
+              exit 1
+            fi
+          done
           PORT="${DEPLOY_SSH_PORT:-22}"
           if ! [[ "$PORT" =~ ^[0-9]+$ ]]; then
             echo "ERROR: Invalid DEPLOY_SSH_PORT '${PORT}'" >&2
@@ -233,14 +239,19 @@ jobs:
             exit 1
           fi
 
+          INC_ARGS=()
+          if [[ -f "${RELEASE_DIR}/rsync-includes.txt" ]]; then
+            INC_ARGS=(--include-from="${RELEASE_DIR}/rsync-includes.txt")
+          elif [[ -f "${CACHE_PATH}/rsync-includes.txt" ]]; then
+            INC_ARGS=(--include-from="${CACHE_PATH}/rsync-includes.txt")
+          fi
+
           echo "==> Restoring snapshot ${RELEASE_DIR} -> ${PROD_PATH}..."
           for dir in plugins themes mu-plugins languages; do
             if [[ -d "${RELEASE_DIR}/wp-content/${dir}" ]]; then
               rsync -rlt --delay-updates --delete-after --no-perms --no-owner --no-group --omit-dir-times \
                 --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
-                --include='litespeed-cache/src/data_structure/*.sql' \
-                --include='js_composer/assets/lib/vendor/node_modules/' \
-                --include='js_composer/assets/lib/vendor/node_modules/***' \
+                ${INC_ARGS[@]+"${INC_ARGS[@]}"} \
                 --exclude-from="$EXCLUDES_FILE" \
                 "${RELEASE_DIR}/wp-content/${dir}/" \
                 "${PROD_PATH%/}/wp-content/${dir}/"
@@ -278,9 +289,13 @@ jobs:
           trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
           read -r -a routes <<< "${SMOKE_ROUTES}"
           for route in "${routes[@]}"; do
+            if ! [[ "$route" =~ ^/[A-Za-z0-9_./?=\&%-]*$ ]]; then
+              echo "ERROR: Invalid smoke route '${route}'" >&2
+              exit 1
+            fi
             TARGET="${SITE_URL%/}${route}"
-            HTTP_CODE="$(curl -sS -L -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
-              --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
+            HTTP_CODE="$(curl -sS -L --proto-redir '=https,http' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+              --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -- "$TARGET")"
             echo "Smoke check ${TARGET}: HTTP ${HTTP_CODE}"
             test "$HTTP_CODE" = "200"
             if [[ "$route" != /wp-json* ]]; then

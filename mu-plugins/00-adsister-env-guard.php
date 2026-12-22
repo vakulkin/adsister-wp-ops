@@ -107,17 +107,17 @@ if ( ! function_exists( 'adsister_env_guard_detect_env' ) ) {
 			}
 		}
 
-		if ( function_exists( 'wp_get_environment_type' ) ) {
-			$env = strtolower( trim( (string) wp_get_environment_type() ) );
-			if ( '' !== $env ) {
-				return $env;
-			}
-		}
-
 		if ( defined( 'ADSISTER_ENV_DEFAULT' ) ) {
 			$default = strtolower( trim( (string) constant( 'ADSISTER_ENV_DEFAULT' ) ) );
 			if ( '' !== $default ) {
 				return $default;
+			}
+		}
+
+		if ( function_exists( 'wp_get_environment_type' ) ) {
+			$env = strtolower( trim( (string) wp_get_environment_type() ) );
+			if ( '' !== $env ) {
+				return $env;
 			}
 		}
 
@@ -158,9 +158,26 @@ if ( ! function_exists( 'adsister_env_guard_sanitize_log_value' ) ) {
 	}
 }
 
+if ( ! function_exists( 'adsister_env_guard_current_uid' ) ) {
+	/**
+	 * Return current effective UID when available.
+	 *
+	 * @return int|false
+	 */
+	function adsister_env_guard_current_uid() {
+		if ( function_exists( 'posix_geteuid' ) ) {
+			return posix_geteuid();
+		}
+		if ( function_exists( 'getmyuid' ) ) {
+			return getmyuid();
+		}
+		return false;
+	}
+}
+
 if ( ! function_exists( 'adsister_env_guard_get_log_path' ) ) {
 	/**
-	 * Resolve mail-trap JSONL log path.
+	 * Resolve mail-trap JSONL log path inside a private 0700 directory outside docroot.
 	 *
 	 * @return string
 	 */
@@ -172,15 +189,29 @@ if ( ! function_exists( 'adsister_env_guard_get_log_path' ) ) {
 			}
 		}
 
+		$uid  = adsister_env_guard_current_uid();
 		$seed = defined( 'ABSPATH' ) ? (string) ABSPATH : __FILE__;
 		$hash = substr( hash( 'sha256', $seed ), 0, 12 );
-		return rtrim( sys_get_temp_dir(), '/\\' ) . '/adsister-mail-trap-' . $hash . '.log';
+
+		$dir = '';
+		if ( defined( 'ABSPATH' ) ) {
+			$parent = dirname( rtrim( (string) ABSPATH, '/\\' ) );
+			if ( '' !== $parent && is_dir( $parent ) && is_writable( $parent ) ) {
+				$dir = rtrim( $parent, '/\\' ) . '/.adsister-env-guard';
+			}
+		}
+		if ( '' === $dir ) {
+			$suffix = ( false !== $uid ) ? (string) $uid : 'u';
+			$dir    = rtrim( sys_get_temp_dir(), '/\\' ) . '/adsister-env-guard-' . $suffix;
+		}
+
+		return $dir . '/mail-trap-' . $hash . '.log';
 	}
 }
 
 if ( ! function_exists( 'adsister_env_guard_log_mail' ) ) {
 	/**
-	 * Append a structured JSON entry to the mail-trap log.
+	 * Append a structured JSON entry to the mail-trap log securely (0700 dir, 0600 file).
 	 *
 	 * @param string               $source  Hook name.
 	 * @param array<string, mixed> $context Metadata about the trapped message.
@@ -200,22 +231,60 @@ if ( ! function_exists( 'adsister_env_guard_log_mail' ) ) {
 			return;
 		}
 
-		$log_path = adsister_env_guard_get_log_path();
-		if ( is_link( $log_path ) ) {
-			return;
-		}
-		if ( file_exists( $log_path ) ) {
-			$size = @filesize( $log_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-			if ( is_int( $size ) && $size >= 5242880 ) {
-				$backup = $log_path . '.1';
-				if ( ! is_link( $backup ) ) {
-					@rename( $log_path, $backup ); // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename, WordPress.PHP.NoSilencedErrors.Discouraged
+		$log_path  = adsister_env_guard_get_log_path();
+		$log_dir   = dirname( $log_path );
+		$uid       = adsister_env_guard_current_uid();
+		$old_umask = umask( 0077 );
+
+		try {
+			if ( ! defined( 'ADSISTER_ENV_MAIL_TRAP_LOG' ) && ! file_exists( $log_dir ) && ! is_link( $log_dir ) ) {
+				@mkdir( $log_dir, 0700, true ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir, WordPress.PHP.NoSilencedErrors.Discouraged
+			}
+			clearstatcache( true, $log_dir );
+			if ( is_link( $log_dir ) || ! is_dir( $log_dir ) ) {
+				return;
+			}
+			if ( ! defined( 'ADSISTER_ENV_MAIL_TRAP_LOG' ) ) {
+				$dir_owner = @fileowner( $log_dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				if ( false !== $uid && false !== $dir_owner && $dir_owner !== $uid ) {
+					return;
+				}
+				@chmod( $log_dir, 0700 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.chmod_chmod, WordPress.PHP.NoSilencedErrors.Discouraged
+			}
+
+			clearstatcache( true, $log_path );
+			if ( is_link( $log_path ) ) {
+				return;
+			}
+			if ( file_exists( $log_path ) ) {
+				$owner = @fileowner( $log_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				if ( ! is_file( $log_path ) || ( false !== $uid && false !== $owner && $owner !== $uid ) ) {
+					return;
+				}
+				$size = @filesize( $log_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				if ( is_int( $size ) && $size >= 5242880 ) {
+					$backup = $log_path . '.1';
+					clearstatcache( true, $backup );
+					if ( ! is_link( $backup ) ) {
+						@rename( $log_path, $backup ); // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename, WordPress.PHP.NoSilencedErrors.Discouraged
+					}
 				}
 			}
-		}
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents, WordPress.PHP.NoSilencedErrors.Discouraged
-		if ( false !== @file_put_contents( $log_path, $encoded . "\n", FILE_APPEND | LOCK_EX ) ) {
+
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged
+			$fp = @fopen( $log_path, 'ab' );
+			if ( false === $fp ) {
+				return;
+			}
+			if ( @flock( $fp, LOCK_EX ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				@fwrite( $fp, $encoded . "\n" ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.PHP.NoSilencedErrors.Discouraged
+				@fflush( $fp ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				@flock( $fp, LOCK_UN ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			}
+			@fclose( $fp ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose, WordPress.PHP.NoSilencedErrors.Discouraged
 			@chmod( $log_path, 0600 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.chmod_chmod, WordPress.PHP.NoSilencedErrors.Discouraged
+		} finally {
+			umask( $old_umask );
 		}
 	}
 }
@@ -332,9 +401,15 @@ if ( ! function_exists( 'adsister_env_guard_is_host_blocked' ) ) {
 				'host'    => 'invalid',
 			);
 		}
+		if ( preg_match( '/[\\\\\x00-\x1F\x7F]/', $url ) ) {
+			return array(
+				'blocked' => true,
+				'host'    => 'invalid',
+			);
+		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.parse_url_parse_url
 		$host = function_exists( 'wp_parse_url' ) ? wp_parse_url( $url, PHP_URL_HOST ) : parse_url( $url, PHP_URL_HOST );
-		if ( ! is_string( $host ) || '' === $host ) {
+		if ( ! is_string( $host ) || '' === $host || preg_match( '/[\\\\\s\x00-\x1F\x7F]/', $host ) ) {
 			return array(
 				'blocked' => true,
 				'host'    => 'invalid',
@@ -397,9 +472,32 @@ if ( ! function_exists( 'adsister_env_guard_block_redirect' ) ) {
 		if ( count( adsister_env_guard_get_blocked_hosts() ) === 0 ) {
 			return;
 		}
-		$check = adsister_env_guard_is_host_blocked( $location );
+		if ( is_string( $location ) ) {
+			$trimmed = trim( $location );
+			if ( preg_match( '/[\\\\\x00-\x1F\x7F]/', $trimmed ) ) {
+				$candidate = $trimmed;
+			} else {
+				$has_scheme = (bool) preg_match( '/^[a-zA-Z][a-zA-Z0-9+.-]*:/', $trimmed );
+				// Allow relative same-origin redirects (e.g. /checkout or ?step=2); check scheme-bearing and protocol-relative URLs.
+				if ( '' !== $trimmed && 0 !== strpos( $trimmed, '//' ) && ! $has_scheme ) {
+					return;
+				}
+				if ( 0 === strpos( $trimmed, '//' ) ) {
+					$candidate = 'https:' . $trimmed;
+				} elseif ( preg_match( '/^([a-zA-Z][a-zA-Z0-9+.-]*):\/(?!\/)(.+)$/', $trimmed, $m ) ) {
+					$candidate = $m[1] . '://' . $m[2];
+				} elseif ( preg_match( '/^([a-zA-Z][a-zA-Z0-9+.-]*):([^\/].*)$/', $trimmed, $m ) ) {
+					$candidate = $m[1] . '://' . $m[2];
+				} else {
+					$candidate = $trimmed;
+				}
+			}
+		} else {
+			$candidate = $location;
+		}
+		$check = adsister_env_guard_is_host_blocked( $candidate );
 		if ( $check['blocked'] ) {
-			$safe_url = is_string( $location ) ? adsister_env_guard_redact_url( $location ) : '[invalid-url]';
+			$safe_url = is_string( $location ) ? adsister_env_guard_redact_url( $candidate ) : '[invalid-url]';
 			throw new \RuntimeException(
 				sprintf( 'Blocked HTTP redirect on non-production host (%s): %s', $check['host'], $safe_url )
 			);
@@ -488,6 +586,28 @@ if ( ! function_exists( 'adsister_env_guard_render_badge_css' ) ) {
 	}
 }
 
+if ( ! function_exists( 'adsister_env_guard_should_render_link_guard_js' ) ) {
+	/**
+	 * Determine whether browser link-rewriter JS should render in the current request context.
+	 *
+	 * @param string|null $sapi Optional SAPI override (defaults to PHP_SAPI).
+	 * @return bool
+	 */
+	function adsister_env_guard_should_render_link_guard_js( ?string $sapi = null ): bool {
+		$effective_sapi = null === $sapi ? PHP_SAPI : $sapi;
+		if ( 'cli' === $effective_sapi ) {
+			return false;
+		}
+		if ( function_exists( 'wp_doing_ajax' ) && wp_doing_ajax() ) {
+			return false;
+		}
+		if ( defined( 'REST_REQUEST' ) && REST_REQUEST ) {
+			return false;
+		}
+		return count( adsister_env_guard_get_prod_domains() ) > 0;
+	}
+}
+
 if ( ! function_exists( 'adsister_env_guard_render_link_guard_js' ) ) {
 	/**
 	 * Render browser title prefix and production-domain link rewriter on non-prod.
@@ -495,20 +615,11 @@ if ( ! function_exists( 'adsister_env_guard_render_link_guard_js' ) ) {
 	 * @return void
 	 */
 	function adsister_env_guard_render_link_guard_js(): void {
-		if ( 'cli' === PHP_SAPI ) {
-			return;
-		}
-		if ( function_exists( 'wp_doing_ajax' ) && wp_doing_ajax() ) {
-			return;
-		}
-		if ( defined( 'REST_REQUEST' ) && REST_REQUEST ) {
+		if ( ! adsister_env_guard_should_render_link_guard_js() ) {
 			return;
 		}
 
 		$prod_domains = adsister_env_guard_get_prod_domains();
-		if ( count( $prod_domains ) === 0 ) {
-			return;
-		}
 
 		$env       = strtoupper( adsister_env_guard_detect_env() );
 		$prefix    = '[' . $env . '] ';

@@ -43,7 +43,7 @@ jobs:
       wp_cli_cmd: 'wp'
       db_dump_mode: 'mysqldump_cnf'
       db_cnf_path: ${{ inputs.environment == 'production' && '$HOME/.config/backup/wp.my.cnf' || '$HOME/.config/backup/staging.my.cnf' }}
-      min_dump_bytes: ${{ inputs.environment == 'production' && 1048576 || 1048576 }}
+      min_dump_bytes: 1048576
       staging_auth_mode: 'basic_auth'
       smoke_routes: '/ /cart/'
       expect_cf_ray: false

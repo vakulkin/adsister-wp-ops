@@ -109,6 +109,10 @@ on:
         type: string
         required: false
         default: ''
+      extra_allowed_regex:
+        type: string
+        required: false
+        default: ''
       run_gitleaks:
         type: boolean
         required: false
@@ -154,6 +158,7 @@ jobs:
       php_version: ${{ inputs.php_version }}
       lint_paths: ${{ inputs.lint_paths }}
       extra_forbidden_regex: ${{ inputs.extra_forbidden_regex }}
+      extra_allowed_regex: ${{ inputs.extra_allowed_regex }}
       run_gitleaks: ${{ inputs.run_gitleaks }}
       gitleaks_targets: ${{ inputs.gitleaks_targets }}
       test_script: ${{ inputs.test_script }}
@@ -190,6 +195,8 @@ jobs:
           DB_DUMP_MODE: ${{ inputs.db_dump_mode }}
           STAGING_AUTH_MODE: ${{ inputs.staging_auth_mode }}
           WP_CLI_CMD: ${{ inputs.wp_cli_cmd }}
+          MIN_DUMP_BYTES: ${{ inputs.min_dump_bytes }}
+          BACKUP_KEEP_COUNT: ${{ inputs.backup_keep_count }}
         run: |
           set -euo pipefail
           for var in DEPLOY_SSH_KEY DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KNOWN_HOSTS; do
@@ -198,6 +205,20 @@ jobs:
               exit 1
             fi
           done
+          for var in DEPLOY_SSH_USER DEPLOY_SSH_HOST; do
+            if [[ "${!var}" == -* || "${!var}" =~ [[:space:]] ]]; then
+              echo "ERROR: Unsafe characters in ${var}" >&2
+              exit 1
+            fi
+          done
+          if ! [[ "$MIN_DUMP_BYTES" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Invalid min_dump_bytes '${MIN_DUMP_BYTES}'" >&2
+            exit 1
+          fi
+          if ! [[ "$BACKUP_KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: Invalid backup_keep_count '${BACKUP_KEEP_COUNT}'" >&2
+            exit 1
+          fi
           validate_safe_path() {
             local label="$1" val="$2"
             if ! [[ "$val" =~ ^(\$HOME/|~/|/)[A-Za-z0-9_./-]+$ ]] || [[ "$val" == *..* ]]; then
@@ -277,7 +298,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             PROD_PATH_GUARD="$(printf '%q' "$PROD_PATH_GUARD")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
@@ -439,33 +460,69 @@ jobs:
           .vscode/
           .idea/
           EOF
+          INCLUDES_FILE="${RUNNER_TEMP}/rsync-includes-combined.txt"
+          : > "$INCLUDES_FILE"
+          if [[ -d wp-content/plugins/litespeed-cache ]]; then
+            printf '%s\n' 'litespeed-cache/src/data_structure/*.sql' >> "$INCLUDES_FILE"
+          fi
+          if [[ -d wp-content/plugins/wordfence ]]; then
+            printf '%s\n' \
+              'wordfence/' \
+              'wordfence/lib/' \
+              'wordfence/lib/noc1.key' \
+              'wordfence/vendor/' \
+              'wordfence/vendor/wordfence/' \
+              'wordfence/vendor/wordfence/wf-waf/' \
+              'wordfence/vendor/wordfence/wf-waf/src/' \
+              'wordfence/vendor/wordfence/wf-waf/src/rules.key' \
+              'wordfence/vendor/wordfence/wf-waf/src/falsepositive.key' \
+              'wordfence/vendor/wordfence/wf-waf/src/cacert.pem' >> "$INCLUDES_FILE"
+          fi
+          if [[ -d wp-content/plugins/js_composer ]]; then
+            printf '%s\n' \
+              'js_composer/assets/lib/vendor/node_modules/' \
+              'js_composer/assets/lib/vendor/node_modules/***' >> "$INCLUDES_FILE"
+          fi
+          if [[ -f scripts/rsync-includes.txt ]]; then
+            tr -d '\r' < scripts/rsync-includes.txt >> "$INCLUDES_FILE"
+            printf '\n' >> "$INCLUDES_FILE"
+          fi
           if [[ -f scripts/rsync-excludes.txt ]]; then
-            cat scripts/rsync-excludes.txt >> "$EXCLUDES_FILE"
+            printf '\n' >> "$EXCLUDES_FILE"
+            tr -d '\r' < scripts/rsync-excludes.txt >> "$EXCLUDES_FILE"
+            printf '\n' >> "$EXCLUDES_FILE"
           fi
 
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15"
+          REMOTE_ABS="$REMOTE_PATH"
+          if [[ "$REMOTE_ABS" != /* ]]; then
+            REMOTE_ABS="$($SSH_CMD -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+              REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
+              'bash -s' <<'REMOTE'
+          set -euo pipefail
+          case "$REMOTE_PATH" in
+            '$HOME'/*) printf '%s/%s\n' "$HOME" "${REMOTE_PATH#\$HOME/}" ;;
+            '~'/*) printf '%s/%s\n' "$HOME" "${REMOTE_PATH#\~/}" ;;
+            '$HOME'|'~') printf '%s\n' "$HOME" ;;
+            *) printf '%s\n' "$REMOTE_PATH" ;;
+          esac
+          REMOTE
+            )"
+          fi
+          if [[ "$REMOTE_ABS" != /* ]]; then
+            echo "ERROR: Resolved remote_path is not an absolute path: '${REMOTE_ABS}'" >&2
+            exit 1
+          fi
           for dir in plugins themes mu-plugins languages; do
             if [[ -d "wp-content/${dir}" ]]; then
               echo "==> Syncing wp-content/${dir}/ -> staging..."
-              rsync -rltzs --delete-delay --no-perms --no-owner --no-group --omit-dir-times \
+              rsync -rltzs --safe-links --delete-delay --no-perms --no-owner --no-group --omit-dir-times \
                 --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
-                --include='litespeed-cache/src/data_structure/*.sql' \
-                --include='wordfence/' \
-                --include='wordfence/lib/' \
-                --include='wordfence/lib/noc1.key' \
-                --include='wordfence/vendor/' \
-                --include='wordfence/vendor/wordfence/' \
-                --include='wordfence/vendor/wordfence/wf-waf/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/rules.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/falsepositive.key' \
-                --include='wordfence/vendor/wordfence/wf-waf/src/cacert.pem' \
-                --include='js_composer/assets/lib/vendor/node_modules/' \
-                --include='js_composer/assets/lib/vendor/node_modules/***' \
+                --include-from="$INCLUDES_FILE" \
                 --exclude-from="$EXCLUDES_FILE" \
                 -e "$SSH_CMD" \
                 "wp-content/${dir}/" \
-                "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}:${REMOTE_PATH%/}/wp-content/${dir}/"
+                "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}:${REMOTE_ABS%/}/wp-content/${dir}/"
             fi
           done
 
@@ -491,7 +548,7 @@ jobs:
               -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
               -o BatchMode=yes -o ConnectTimeout=15 \
-              "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+              -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
               "REMOTE_PATH=$(printf '%q' "$REMOTE_PATH") WP_CLI_CMD=$(printf '%q' "$WP_CLI_CMD") bash -c $(printf '%q' "$REMOTE_EXEC")" \
               < "$HOOK_PATH"
           else
@@ -515,7 +572,7 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            -- "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             REMOTE_PATH="$(printf '%q' "$REMOTE_PATH")" \
             WP_CLI_CMD="$(printf '%q' "$WP_CLI_CMD")" \
             RUN_DB_UPDATES="$(printf '%q' "$RUN_DB_UPDATES")" \
@@ -622,7 +679,14 @@ jobs:
           AUTH_BODY="$(mktemp)"
           trap 'rm -f "$UNAUTH_HDR" "$AUTH_HDR" "$AUTH_BODY"' EXIT
           TARGET="${SITE_URL%/}/"
-          curl_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+          curl_esc() {
+            local v="$1"
+            if [[ "$v" == *$'\n'* || "$v" == *$'\r'* ]]; then
+              echo "ERROR: Control character rejected in curl config value" >&2
+              exit 1
+            fi
+            printf '%s' "$v" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+          }
 
           UNAUTH_CODE="$(curl -sS -o /dev/null -D "$UNAUTH_HDR" -w '%{http_code}' --max-time 20 \
             --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
@@ -647,9 +711,10 @@ jobs:
             fi
             grep -qiE '^x-robots-tag:.*noindex' "$UNAUTH_HDR"
             if [[ -n "${STAGING_BASIC_AUTH:-}" ]]; then
-              AUTH_CODE="$(printf 'user = "%s"\n' "$(curl_esc "$STAGING_BASIC_AUTH")" \
+              ESC_AUTH="$(curl_esc "$STAGING_BASIC_AUTH")"
+              AUTH_CODE="$(printf 'user = "%s"\n' "$ESC_AUTH" \
                 | curl -sS -o "$AUTH_BODY" -D "$AUTH_HDR" -w '%{http_code}' --max-time 25 \
-                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - -- "$TARGET")"
               echo "Authenticated HTTP status: ${AUTH_CODE}"
               test "$AUTH_CODE" = "200"
               check_auth_body
@@ -660,16 +725,18 @@ jobs:
               exit 1
             fi
             if [[ "$UNAUTH_CODE" == "302" ]]; then
-              grep -qiE '^location:.*cloudflareaccess' "$UNAUTH_HDR"
+              grep -qiE '^location:[[:space:]]*https://[^/]*\.cloudflareaccess\.com/' "$UNAUTH_HDR"
             elif [[ "$UNAUTH_CODE" != "401" && "$UNAUTH_CODE" != "403" ]]; then
               echo "ERROR: Unexpected Zero Trust HTTP status ${UNAUTH_CODE}" >&2
               exit 1
             fi
             if [[ -n "${CF_ACCESS_CLIENT_ID:-}" && -n "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
+              ESC_CF_ID="$(curl_esc "$CF_ACCESS_CLIENT_ID")"
+              ESC_CF_SECRET="$(curl_esc "$CF_ACCESS_CLIENT_SECRET")"
               AUTH_CODE="$(printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' \
-                  "$(curl_esc "$CF_ACCESS_CLIENT_ID")" "$(curl_esc "$CF_ACCESS_CLIENT_SECRET")" \
+                  "$ESC_CF_ID" "$ESC_CF_SECRET" \
                 | curl -sS -o "$AUTH_BODY" -D "$AUTH_HDR" -w '%{http_code}' --max-time 25 \
-                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - -- "$TARGET")"
               echo "Authenticated Zero Trust HTTP status: ${AUTH_CODE}"
               test "$AUTH_CODE" = "200"
               check_auth_body

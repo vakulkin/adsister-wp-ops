@@ -18,7 +18,7 @@ with:
   site_url: 'https://example-store.com'
   wp_cli_cmd: '/opt/alt/php83/usr/bin/php -d memory_limit=512M /usr/local/bin/wp-cli.phar'
   deploy_strategy: 'direct_maintenance'
-  maintenance_mode: true
+  maintenance_mode: ${{ inputs.maintenance_mode || true }}
   db_dump_mode: 'wp_cli'
   min_dump_bytes: 1048576
   smoke_routes: '/ /cart/'
@@ -26,3 +26,5 @@ with:
   expect_ext_object_cache: false
   purge_litespeed: true
 ```
+
+Optional overrides: `run_db_updates: ${{ inputs.run_db_updates || false }}`, `test_script: 'scripts/ci-test.sh'`, and `db_cnf_path: '$HOME/.config/backup/wp.my.cnf'` when switching to `db_dump_mode: 'mysqldump_cnf'`.

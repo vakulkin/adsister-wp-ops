@@ -31,6 +31,7 @@ ERROR_LOGS="${ERR_LOG}"
 GROWTH_LOGS="${GROW_LOG}|10"
 LOADAVG_FILE="${LOAD_FILE}"
 EOF
+chmod 600 "$ENV_FILE"
 
 assert_contains() {
 	local haystack="$1" needle="$2" label="$3"
@@ -113,6 +114,7 @@ SITE_NAME="\$(touch ${MARKER})"
 STATE_DIR="${STATE_DIR}"
 LOADAVG_FILE="${LOAD_FILE}"
 EOF
+chmod 600 "$SAFE_ENV"
 printf '0.10 0.10 0.10 1/100 1\n' > "$LOAD_FILE"
 bash "$WATCH" --env-file "$SAFE_ENV" --dry-run >/dev/null
 if [[ -e "$MARKER" ]]; then
@@ -120,3 +122,71 @@ if [[ -e "$MARKER" ]]; then
 	exit 1
 fi
 echo "PASS: env file parser does not execute command substitution"
+
+# 10. Group/world-readable or writable env files (0644, 0666) are rejected
+for bad_mode in 644 666; do
+	BAD_ENV="${TMP_DIR}/bad_${bad_mode}.env"
+	printf 'SITE_NAME="test-store"\n' > "$BAD_ENV"
+	chmod "$bad_mode" "$BAD_ENV"
+	if bash "$WATCH" --env-file "$BAD_ENV" --dry-run >/dev/null 2>&1; then
+		echo "FAIL: Expected mode ${bad_mode} env file to be rejected" >&2
+		exit 1
+	fi
+done
+echo "PASS: env files with mode 0644/0666 rejected"
+
+# 11. Mocked curl verifies Telegram & Healthchecks delivery use -K - with zero secrets/msg in argv
+MOCK_BIN="${TMP_DIR}/bin"
+mkdir -p "$MOCK_BIN"
+CURL_ARGV_LOG="${TMP_DIR}/curl_argv.log"
+CURL_STDIN_LOG="${TMP_DIR}/curl_stdin.log"
+cat > "${MOCK_BIN}/curl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${CURL_ARGV_LOG}"
+cat >> "${CURL_STDIN_LOG}"
+printf -- '---\n' >> "${CURL_STDIN_LOG}"
+exit 0
+EOF
+chmod 755 "${MOCK_BIN}/curl"
+
+MOCK_ENV="${TMP_DIR}/mock.env"
+cat > "$MOCK_ENV" <<EOF
+SITE_NAME="mock-store"
+STATE_DIR="${TMP_DIR}/mock_state"
+LSPHP_MAX=9999
+LOAD_MAX=999.0
+DISK_TARGET="/"
+DISK_MAX_PCT=100
+LOADAVG_FILE="${LOAD_FILE}"
+TELEGRAM_BOT_TOKEN="123456:TESTTOKEN_ABCXYZ"
+TELEGRAM_CHAT_ID="-100999888777"
+HC_PING_URL="https://hc-ping.example.test/check-1"
+EOF
+chmod 600 "$MOCK_ENV"
+
+printf '0.10 0.10 0.10 1/100 1\n' > "$LOAD_FILE"
+PATH="${MOCK_BIN}:${PATH}" bash "$WATCH" --env-file "$MOCK_ENV" --test-alert
+if grep -Fq "TESTTOKEN_ABCXYZ" "$CURL_ARGV_LOG" || grep -Fq -- "-100999888777" "$CURL_ARGV_LOG" || grep -Fq "SYNTHETIC TEST" "$CURL_ARGV_LOG"; then
+	echo "FAIL: Telegram secrets or alert text leaked into curl argv" >&2
+	exit 1
+fi
+grep -Fq 'bot123456:TESTTOKEN_ABCXYZ/sendMessage' "$CURL_STDIN_LOG"
+grep -Fq 'data-urlencode = "chat_id=-100999888777"' "$CURL_STDIN_LOG"
+grep -Fq 'data-urlencode = "text@' "$CURL_STDIN_LOG"
+echo "PASS: Telegram uses -K - stdin with zero secrets/msg in curl argv"
+
+: > "$CURL_STDIN_LOG"
+PATH="${MOCK_BIN}:${PATH}" bash "$WATCH" --env-file "$MOCK_ENV"
+grep -Fq 'url = "https://hc-ping.example.test/check-1"' "$CURL_STDIN_LOG"
+: > "$CURL_STDIN_LOG"
+printf '999.50 500.00 100.00 1/100 1\n' > "$LOAD_FILE"
+PATH="${MOCK_BIN}:${PATH}" bash "$WATCH" --env-file "$MOCK_ENV"
+grep -Fq 'url = "https://hc-ping.example.test/check-1/fail"' "$CURL_STDIN_LOG"
+echo "PASS: Healthchecks OK and /fail pings verified via -K -"
+
+# 12. ops/health_watch.env.example contains zero unexpanded $VAR placeholders
+if grep -vE '^[[:space:]]*(#|$)' "${REPO_ROOT}/ops/health_watch.env.example" | grep -q '\$'; then
+	echo "FAIL: ops/health_watch.env.example contains unexpanded \$VAR reference" >&2
+	exit 1
+fi
+echo "PASS: ops/health_watch.env.example uses literal paths (no \$VAR)"

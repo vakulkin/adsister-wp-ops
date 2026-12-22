@@ -151,6 +151,8 @@ jobs:
           BACKUP_DIR: ${{ inputs.backup_dir }}
           DB_CNF_PATH: ${{ inputs.db_cnf_path }}
           SITE_URL: ${{ inputs.site_url }}
+          MIN_DUMP_BYTES: ${{ inputs.min_dump_bytes }}
+          BACKUP_KEEP_COUNT: ${{ inputs.backup_keep_count }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
@@ -201,6 +203,14 @@ jobs:
             echo "ERROR: Unsafe characters in wp_cli_cmd" >&2
             exit 1
           fi
+          if ! [[ "$MIN_DUMP_BYTES" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Invalid min_dump_bytes '${MIN_DUMP_BYTES}'" >&2
+            exit 1
+          fi
+          if ! [[ "$BACKUP_KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: Invalid backup_keep_count '${BACKUP_KEEP_COUNT}'" >&2
+            exit 1
+          fi
           echo "OK: Core update inputs validated (env=${TARGET_ENV}, version=${TARGET_VERSION:-latest}, locale=${TARGET_LOCALE:-default})"
 
       - name: Setup SSH
@@ -217,6 +227,12 @@ jobs:
           for var in DEPLOY_SSH_KEY DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KNOWN_HOSTS; do
             if [[ -z "${!var:-}" ]]; then
               echo "ERROR: Missing required secret ${var}" >&2
+              exit 1
+            fi
+          done
+          for var in DEPLOY_SSH_USER DEPLOY_SSH_HOST; do
+            if [[ "${!var}" == -* || "${!var}" =~ [[:space:]] ]]; then
+              echo "ERROR: Unsafe characters in ${var}" >&2
               exit 1
             fi
           done
@@ -395,7 +411,26 @@ jobs:
           "${WP_ARR[@]}" --path="$R_PATH" core update-db --skip-plugins --skip-themes
           "${WP_ARR[@]}" --path="$R_PATH" language core update || true
           if [[ "$VERIFY_CHECKSUMS" == "true" ]]; then
-            "${WP_ARR[@]}" --path="$R_PATH" core verify-checksums --skip-plugins --skip-themes
+            set +e
+            VERIFY_OUT="$("${WP_ARR[@]}" --path="$R_PATH" core verify-checksums --skip-plugins --skip-themes 2>&1)"
+            VERIFY_RC=$?
+            set -e
+            printf '%s\n' "$VERIFY_OUT"
+            if [[ "$VERIFY_RC" -ne 0 ]]; then
+              NON_EMPTY="$(printf '%s\n' "$VERIFY_OUT" | grep -Ev '^[[:space:]]*$' || true)"
+              UNEXPECTED_LINES="$(printf '%s\n' "$NON_EMPTY" \
+                | grep -Ev "^Warning: File doesn't exist: (xmlrpc\.php|readme\.html|license\.txt)$" \
+                | grep -Ev "^Error: WordPress installation doesn't verify against checksums\.$" || true)"
+              HAS_ALLOWED_MISSING=0
+              if printf '%s\n' "$NON_EMPTY" | grep -Eq "^Warning: File doesn't exist: (xmlrpc\.php|readme\.html|license\.txt)$"; then
+                HAS_ALLOWED_MISSING=1
+              fi
+              if [[ -n "$UNEXPECTED_LINES" || "$HAS_ALLOWED_MISSING" -ne 1 ]]; then
+                echo "ERROR: Unexpected WordPress core checksum failure" >&2
+                exit 1
+              fi
+              echo "OK: Only intentionally removed B-Strict root files reported missing by verify-checksums"
+            fi
           fi
           rm -f "${R_PATH%/}/xmlrpc.php" "${R_PATH%/}/readme.html" "${R_PATH%/}/license.txt"
           if [[ "$TARGET_ENV" == "production" && "$PURGE_LITESPEED" == "true" ]]; then
@@ -462,14 +497,22 @@ jobs:
           HDR_FILE="$(mktemp)"
           BODY_FILE="$(mktemp)"
           trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT
-          curl_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+          curl_esc() {
+            local v="$1"
+            if [[ "$v" == *$'\n'* || "$v" == *$'\r'* ]]; then
+              echo "ERROR: Control character rejected in curl config value" >&2
+              exit 1
+            fi
+            printf '%s' "$v" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+          }
 
           if [[ "$TARGET_ENV" == "staging" ]]; then
             TARGET="${SITE_URL%/}/"
             if [[ "$STAGING_AUTH_MODE" == "basic_auth" && -n "${STAGING_BASIC_AUTH:-}" ]]; then
-              CODE="$(printf 'user = "%s"\n' "$(curl_esc "$STAGING_BASIC_AUTH")" \
+              ESC_AUTH="$(curl_esc "$STAGING_BASIC_AUTH")"
+              CODE="$(printf 'user = "%s"\n' "$ESC_AUTH" \
                 | curl -sS -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' --max-time 25 \
-                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - -- "$TARGET")"
               echo "Staging auth status: ${CODE}"
               test "$CODE" = "200"
               grep -qiE '^x-robots-tag:.*noindex' "$HDR_FILE"
@@ -479,10 +522,12 @@ jobs:
                 exit 1
               fi
             elif [[ "$STAGING_AUTH_MODE" == "cf_zero_trust" && -n "${CF_ACCESS_CLIENT_ID:-}" && -n "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
+              ESC_CF_ID="$(curl_esc "$CF_ACCESS_CLIENT_ID")"
+              ESC_CF_SECRET="$(curl_esc "$CF_ACCESS_CLIENT_SECRET")"
               CODE="$(printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' \
-                  "$(curl_esc "$CF_ACCESS_CLIENT_ID")" "$(curl_esc "$CF_ACCESS_CLIENT_SECRET")" \
+                  "$ESC_CF_ID" "$ESC_CF_SECRET" \
                 | curl -sS -o "$BODY_FILE" -D "$HDR_FILE" -w '%{http_code}' --max-time 25 \
-                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - "$TARGET")"
+                  --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -K - -- "$TARGET")"
               echo "Staging Zero Trust status: ${CODE}"
               test "$CODE" = "200"
               grep -qiE '^x-robots-tag:.*noindex' "$HDR_FILE"
@@ -496,6 +541,11 @@ jobs:
                 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
               echo "Staging unauthenticated guard status: ${CODE}"
               test "$CODE" != "200"
+              if [[ "$STAGING_AUTH_MODE" == "basic_auth" ]]; then
+                grep -qiE '^x-robots-tag:.*noindex' "$HDR_FILE"
+              elif [[ "$CODE" == "302" ]]; then
+                grep -qiE '^location:[[:space:]]*https://[^/]*\.cloudflareaccess\.com/' "$HDR_FILE"
+              fi
             fi
             if [[ "$EXPECT_CF_RAY" == "true" ]]; then
               grep -qi '^cf-ray:' "$HDR_FILE"
@@ -503,9 +553,13 @@ jobs:
           else
             read -r -a routes <<< "${SMOKE_ROUTES}"
             for route in "${routes[@]}"; do
+              if ! [[ "$route" =~ ^/[A-Za-z0-9_./?=\&%-]*$ ]]; then
+                echo "ERROR: Invalid smoke route '${route}'" >&2
+                exit 1
+              fi
               TARGET="${SITE_URL%/}${route}"
-              CODE="$(curl -sS -L -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
-                --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" "$TARGET")"
+              CODE="$(curl -sS -L --proto-redir '=https,http' -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
+                --max-time 30 --retry 2 --retry-delay 3 -A "Adsister-CI-Smoke/1.0" -- "$TARGET")"
               echo "Prod smoke ${TARGET}: HTTP ${CODE}"
               test "$CODE" = "200"
               if [[ "$route" != /wp-json* ]]; then

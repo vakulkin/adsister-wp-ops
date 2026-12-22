@@ -114,8 +114,8 @@ fi
 
 validate_safe_path() {
 	local label="$1" val="$2"
-	if ! [[ "$val" =~ ^(\$HOME/|~/|/)[A-Za-z0-9_./-]+$ ]] || [[ "$val" == *..* ]]; then
-		echo "ERR: Unsafe ${label} '${val}'" >&2
+	if ! [[ "$val" =~ ^(\$HOME/|/)[A-Za-z0-9_./-]+$ ]] || [[ "$val" == *..* ]]; then
+		echo "ERR: Unsafe ${label} '${val}' (use absolute /... or \$HOME/... without ~/ or ..)" >&2
 		exit 2
 	fi
 }
@@ -174,7 +174,8 @@ case "$PROFILE" in
 		SSH_PORT_HINT="22"
 		;;
 	dhosting)
-		WP_CLI_CMD="/opt/alt/php83/usr/bin/php -d memory_limit=512M /usr/local/bin/wp-cli.phar"
+		ALT_PHP_VER="${PHP_VERSION//./}"
+		WP_CLI_CMD="/opt/alt/php${ALT_PHP_VER}/usr/bin/php -d memory_limit=512M /usr/local/bin/wp-cli.phar"
 		DB_DUMP_MODE="wp_cli"
 		DEPLOY_STRATEGY="direct_maintenance"
 		MAINT_DEFAULT="true"
@@ -220,6 +221,7 @@ PLANNED_FILES=(
 	"${OUTPUT_DIR}/.github/workflows/wp-core-update.yml"
 	"${OUTPUT_DIR}/scripts/ci-test.sh"
 	"${OUTPUT_DIR}/scripts/rsync-excludes.txt"
+	"${OUTPUT_DIR}/scripts/rsync-includes.txt"
 	"${OUTPUT_DIR}/scripts/git-hooks/pre-push"
 )
 if [[ "$WITH_ENV_GUARD" -eq 1 ]]; then
@@ -477,6 +479,7 @@ EOF
 cp "${REPO_ROOT}/templates/scripts/ci-test.sh" "${OUTPUT_DIR}/scripts/ci-test.sh"
 chmod +x "${OUTPUT_DIR}/scripts/ci-test.sh"
 cp "${REPO_ROOT}/templates/scripts/rsync-excludes.txt" "${OUTPUT_DIR}/scripts/rsync-excludes.txt"
+cp "${REPO_ROOT}/templates/scripts/rsync-includes.txt" "${OUTPUT_DIR}/scripts/rsync-includes.txt"
 cp "${REPO_ROOT}/templates/scripts/git-hooks/pre-push" "${OUTPUT_DIR}/scripts/git-hooks/pre-push"
 chmod +x "${OUTPUT_DIR}/scripts/git-hooks/pre-push"
 

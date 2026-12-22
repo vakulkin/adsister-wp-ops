@@ -26,6 +26,9 @@ jobs:
     uses: adsistercom/adsister-wp-ops/.github/workflows/deploy-prod.yml@v1
     with:
       confirm: ${{ inputs.confirm }}
+      php_version: '8.3'
+      lint_paths: 'wp-content/themes wp-content/mu-plugins'
+      gitleaks_targets: 'wp-content/themes wp-content/mu-plugins scripts'
       remote_path: '/home/deployuser/example.com/public_html'
       site_url: 'https://example.com'
       wp_cli_cmd: 'wp'

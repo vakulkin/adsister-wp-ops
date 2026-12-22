@@ -18,6 +18,9 @@ jobs:
   deploy-staging:
     uses: adsistercom/adsister-wp-ops/.github/workflows/deploy-staging.yml@v1
     with:
+      php_version: '8.3'
+      lint_paths: 'wp-content/themes wp-content/mu-plugins'
+      gitleaks_targets: 'wp-content/themes wp-content/mu-plugins scripts'
       remote_path: '/home/deployuser/staging.example.com/public_html'
       prod_path_guard: '/home/deployuser/example.com/public_html'
       site_url: 'https://staging.example.com'
@@ -26,6 +29,8 @@ jobs:
       db_cnf_path: '$HOME/.config/backup/staging.my.cnf'
       staging_auth_mode: 'basic_auth'
       expect_cf_ray: false
+      expect_env_guard: true
+      env_guard_constant: 'ADSISTER_ENV_GUARD_LOADED'
       run_db_updates: ${{ inputs.run_db_updates || false }}
       test_script: 'scripts/ci-test.sh'
     # Explicit mapping required for cross-organization reusable workflows (secrets: inherit is disallowed cross-org).

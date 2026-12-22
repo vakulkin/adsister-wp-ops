@@ -1,0 +1,15 @@
+# Optional site-specific rsync include patterns (processed BEFORE excludes).
+#
+# Use this file when a storefront uses a plugin or theme that requires runtime
+# assets otherwise matched by config/rsync-excludes-base.txt (for example a
+# bundled public .pem certificate or .sql schema file).
+#
+# IMPORTANT:
+#   1. Because rsync evaluates rules in order and skips excluded parent folders,
+#      list parent directories explicitly before the target file pattern:
+#        my-plugin/
+#        my-plugin/certs/
+#        my-plugin/certs/public-ca.pem
+#   2. Pair every tracked runtime file here with `extra_allowed_regex` in your
+#      site repository's `.github/workflows/{ci,deploy-staging,deploy-prod}.yml`
+#      so the B-Strict CI guard permits it in Git without editing adsister-wp-ops.

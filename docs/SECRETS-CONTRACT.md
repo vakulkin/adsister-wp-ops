@@ -38,5 +38,5 @@ host=localhost
 ```
 
 - Enforce `chmod 700 ~/.config/backup` and `chmod 600 ~/.config/backup/*.my.cnf`.
-- On cPanel/Smarthost/Hostinger, prefer a dedicated **read-only** MySQL user (`SELECT`, `SHOW VIEW`, `LOCK TABLES` or `--single-transaction` without locks, `EVENT`, `TRIGGER`) for Production dumps.
+- On cPanel/Smarthost/Hostinger, prefer a dedicated **read-only** MySQL user (`SELECT`, `SHOW VIEW`, `LOCK TABLES` or `--single-transaction` without locks, `EVENT`, `TRIGGER`, plus `SHOW ROUTINE` on MySQL 8 or `SELECT` on `mysql.proc` on MariaDB/MySQL 5.7 because backups run with `--routines --triggers`) for Production dumps.
 - Staging backups must use a separate user/file that has **no access** to the Production database.
