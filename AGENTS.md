@@ -10,5 +10,5 @@ Shared, public-safe WordPress/WooCommerce B-Strict CI/CD & operations platform.
 - **Tag pinning:** Caller templates and `bootstrap-site.sh` default to `@v1` (never `@main`).
 
 ## Verification Gates
-- `Gate-Fast`: `bash tests/test-workflows.sh && php tests/test-env-guard.php`
-- `Gate-Full`: `bash tests/run-all.sh`
+- **Gate-Fast:** `bash tests/test-workflows.sh && php tests/test-env-guard.php`
+- **Gate-Full:** `bash tests/run-all.sh`

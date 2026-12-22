@@ -34,6 +34,7 @@ Target time for a new storefront: **15–30 minutes**.
    - Add site-only plugin runtime assets (`.sql`, public `.pem`, etc.) to `scripts/rsync-includes.txt` and pair them with `extra_allowed_regex` in `.github/workflows/{ci,deploy-staging,deploy-prod}.yml`.
    - If using `00-adsister-env-guard.php`, define `ADSISTER_ENV_PROD_DOMAINS` and `ADSISTER_ENV_BLOCKED_HOSTS` in `wp-config.php` on Staging/Local (and keep `WP_ENVIRONMENT_TYPE` set to `'staging'` / `'local'`).
    - Install local hook: `git config core.hooksPath scripts/git-hooks`.
+   - Create or update the site repo's `AGENTS.md` declaring its required local MCP plugins (e.g. `MCP: <site-slug>-hostinger, <site-slug>-local-db`) and `Gate-Fast:` / `Gate-Full:` commands so local Pre-Flight checks verify plugin toggles automatically.
 6. **Validate end-to-end**:
    - Push to `staging` -> verify `ci` + `deploy-staging` pass.
    - Open PR `staging -> main` -> merge.
