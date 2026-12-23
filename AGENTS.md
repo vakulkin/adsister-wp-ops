@@ -12,3 +12,8 @@ Shared, public-safe WordPress/WooCommerce B-Strict CI/CD & operations platform.
 ## Verification Gates
 - **Gate-Fast:** `bash tests/test-workflows.sh && php tests/test-env-guard.php`
 - **Gate-Full:** `bash tests/run-all.sh`
+
+## Runbook Evolution (Proactive Proposals)
+- **Trigger:** When live migration, hosting, Cloudflare/SSL, DB, or CI/CD work reveals a reusable best practice, default preference, or host gotcha not yet captured in `docs/MIGRATION-RUNBOOK.md`, append a 1-line proposal at the end of the reply asking whether to record it (with suggested status: `Required`, `Default`, `Conditional`, or `Optional`).
+- **Signal filter:** Propose only practices reusable across `>=2` storefronts (skip one-off single-site quirks).
+- **Approval & hygiene:** Never modify `docs/MIGRATION-RUNBOOK.md` silently; wait for user confirmation, write strictly anonymized examples (`example.com`, `203.0.113.10`), and run `bash tests/run-all.sh`.
